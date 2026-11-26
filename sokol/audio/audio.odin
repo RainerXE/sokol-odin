@@ -22,9 +22,9 @@ package sokol_audio
     SOKOL_API_DECL      - same as SOKOL_AUDIO_API_DECL
     SOKOL_API_IMPL      - public function implementation prefix (default: -)
 
-    SAUDIO_RING_MAX_SLOTS           - max number of slots in the push-audio ring buffer (default 1024)
-    SAUDIO_OSX_USE_SYSTEM_HEADERS   - define this to force inclusion of system headers on
-                                      macOS instead of using embedded CoreAudio declarations
+    SAUDIO_RING_MAX_SLOTS - max number of slots in the push-audio ring buffer (default 1024)
+    SAUDIO_USE_ALSA     - force the ALSA backend on Linux
+                          (otherwise the PulseAudio backend is used)
 
     If sokol_audio.h is compiled as a DLL, define the following before
     including the declaration or implementation:
@@ -38,8 +38,8 @@ package sokol_audio
 
     - on macOS: AudioToolbox
     - on iOS: AudioToolbox, AVFoundation
-    - on FreeBSD: asound
-    - on Linux: asound
+    - on Linux/FreeBSD with ALSA: asound
+    - on Linux/FreeBSD with PulseAudio: pulse-simple, pulse
     - on Android: aaudio
     - on Windows with MSVC or Clang toolchain: no action needed, libs are defined in-source via pragma-comment-lib
     - on Windows with MINGW/MSYS2 gcc: compile with '-mwin32' and link with -lole32
@@ -52,8 +52,7 @@ package sokol_audio
     Sokol Audio feeds into platform-specific audio backends:
 
     - Windows: WASAPI
-    - Linux: ALSA
-    - FreeBSD: ALSA
+    - Linux/FreeBSD: PulseAudio (default) or ALSA
     - macOS: CoreAudio
     - iOS: CoreAudio+AVAudioSession
     - emscripten: WebAudio with ScriptProcessorNode
@@ -361,6 +360,14 @@ package sokol_audio
 
     For thread synchronisation a Win32 critical section is used.
 
+    By default, the WASAPI backend calls CoInitializeEx(0, COINIT_MULTITHREADED)
+    in saudio_setup() and CoUninitialize() in saudio_shutdown(). This can be
+    disabled with the setup option `saudio_desc.win32.skip_coinitialize`. In that
+    case the library user must make sure to initialize COM before calling
+    saudio_setup() (FWIW though, at least on Win11 it looks like CoInitializeEx
+    isn't needed at all for sokol_audio.h, take that info with a huge grain of salt
+    though).
+
     WASAPI may use a different size for its own streaming buffer then requested,
     so the base latency may be slightly bigger. The current backend implementation
     converts the incoming floating point sample values to signed 16-bit
@@ -370,19 +377,25 @@ package sokol_audio
     so you shouldn't need to add additional linker libs in the build process
     (otherwise this is a bug which should be fixed in sokol_audio.h).
 
+    THE PULSEAUDIO BACKEND
+    ======================
+    The PulseAudio backend is automatically selected when compiling
+    on Linux or FreeBSD.
+
+    You need to link with the 'pulse-simple' and 'pulse' libraries,
+    and the header <pulse/simple.h> must be present (on Ubuntu, those
+    are installed via the libpulse-dev package).
+
     THE ALSA BACKEND
     ================
-    The ALSA backend is automatically selected when compiling on Linux
-    ('linux' is defined).
+    NOTE: the ALSA backend is deprecated.
 
-    For thread synchronisation, the pthread_mutex_* functions are used.
-
-    Samples are directly forwarded to ALSA in 32-bit float format, no
-    further conversion is taking place.
+    To build the ALSA backend on Linux/FreeBSD, define SAUDIO_USE_ALSA before
+    including the sokol_audio.h implementation.
 
     You need to link with the 'asound' library, and the <alsa/asoundlib.h>
-    header must be present (usually both are installed with some sort
-    of ALSA development package).
+    header must be present (on Ubuntu, those are installed via the
+    `libasound2-dev` package).
 
     THE VITA BACKEND
     ================
@@ -589,23 +602,23 @@ when ODIN_OS == .Windows {
         }
     }
 } else when ODIN_OS == .Linux {
-    when ODIN_ARCH == .arm64 {
-        when USE_DLL {
-            when DEBUG { foreign import sokol_audio_clib { "sokol_audio_linux_arm64_gl_debug.so", "system:dl", "system:pthread" } }
-            else       { foreign import sokol_audio_clib { "sokol_audio_linux_arm64_gl_release.so", "system:dl", "system:pthread" } }
-        } else {
-            when DEBUG { foreign import sokol_audio_clib { "sokol_audio_linux_arm64_gl_debug.a", "system:asound", "system:dl", "system:pthread" } }
-            else       { foreign import sokol_audio_clib { "sokol_audio_linux_arm64_gl_release.a", "system:asound", "system:dl", "system:pthread" } }
-        }
-    } else {
-        when USE_DLL {
-            when DEBUG { foreign import sokol_audio_clib { "sokol_audio_linux_x64_gl_debug.so", "system:dl", "system:pthread" } }
-            else       { foreign import sokol_audio_clib { "sokol_audio_linux_x64_gl_release.so", "system:dl", "system:pthread" } }
-        } else {
-            when DEBUG { foreign import sokol_audio_clib { "sokol_audio_linux_x64_gl_debug.a", "system:asound", "system:dl", "system:pthread" } }
-            else       { foreign import sokol_audio_clib { "sokol_audio_linux_x64_gl_release.a", "system:asound", "system:dl", "system:pthread" } }
-        }
-    }
+	when ODIN_ARCH == .arm64 {
+		when USE_DLL {
+			when DEBUG { foreign import sokol_audio_clib { "sokol_audio_linux_arm64_gl_debug.so", "system:dl", "system:pthread" } }
+			else       { foreign import sokol_audio_clib { "sokol_audio_linux_arm64_gl_release.so", "system:dl", "system:pthread" } }
+		} else {
+			when DEBUG { foreign import sokol_audio_clib { "sokol_audio_linux_arm64_gl_debug.a", "system:asound", "system:dl", "system:pthread" } }
+			else       { foreign import sokol_audio_clib { "sokol_audio_linux_arm64_gl_release.a", "system:asound", "system:dl", "system:pthread" } }
+		}
+	} else {
+	    when USE_DLL {
+	        when DEBUG { foreign import sokol_audio_clib { "sokol_audio_linux_x64_gl_debug.so", "system:dl", "system:pthread" } }
+	        else       { foreign import sokol_audio_clib { "sokol_audio_linux_x64_gl_release.so", "system:dl", "system:pthread" } }
+	    } else {
+	        when DEBUG { foreign import sokol_audio_clib { "sokol_audio_linux_x64_gl_debug.a", "system:pulse-simple", "system:pulse", "system:dl", "system:pthread" } }
+	        else       { foreign import sokol_audio_clib { "sokol_audio_linux_x64_gl_release.a", "system:pulse-simple", "system:pulse", "system:dl", "system:pthread" } }
+	    }
+	}
 } else when ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 {
     // Feed sokol_audio_wasm_gl_debug.a or sokol_audio_wasm_gl_release.a into emscripten compiler.
     foreign import sokol_audio_clib { "env.o" }
@@ -649,6 +662,10 @@ Log_Item :: enum i32 {
     ALSA_SND_PCM_HW_PARAMS_SET_RATE_NEAR_FAILED,
     ALSA_SND_PCM_HW_PARAMS_FAILED,
     ALSA_PTHREAD_CREATE_FAILED,
+    PULSEAUDIO_INVALID_SAMPLE_SPEC,
+    PULSEAUDIO_SIMPLE_NEW_FAILED,
+    PULSEAUDIO_SIMPLE_WRITE_FAILED,
+    PULSEAUDIO_PTHREAD_CREATE_FAILED,
     WASAPI_CREATE_EVENT_FAILED,
     WASAPI_CREATE_DEVICE_ENUMERATOR_FAILED,
     WASAPI_GET_DEFAULT_AUDIO_ENDPOINT_FAILED,
@@ -709,6 +726,10 @@ N3ds_Desc :: struct {
     channel_id : c.int,
 }
 
+Win32_Desc :: struct {
+    skip_coinitialize : bool,
+}
+
 Desc :: struct {
     sample_rate : c.int,
     num_channels : c.int,
@@ -718,6 +739,7 @@ Desc :: struct {
     stream_cb : proc "c" (a0: ^f32, a1: c.int, a2: c.int),
     stream_userdata_cb : proc "c" (a0: ^f32, a1: c.int, a2: c.int, a3: rawptr),
     user_data : rawptr,
+    win32 : Win32_Desc,
     n3ds : N3ds_Desc,
     allocator : Allocator,
     logger : Logger,

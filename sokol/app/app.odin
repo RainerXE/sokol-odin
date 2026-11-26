@@ -24,6 +24,7 @@ package sokol_app
         #define SOKOL_D3D11
         #define SOKOL_METAL
         #define SOKOL_WGPU
+        #define SOKOL_VULKAN
         #define SOKOL_NOAPI
 
     Optionally provide the following defines with your own implementations:
@@ -67,24 +68,30 @@ package sokol_app
     Link with the following system libraries:
 
     - on macOS:
-        - all backends: Foundation, Cocoa, QuartzCore
-        - with SOKOL_METAL: Metal, MetalKit
+        - all backends: AppKit, QuartzCore
+        - with SOKOL_METAL: Metal
         - with SOKOL_GLCORE: OpenGL
         - with SOKOL_WGPU: a WebGPU implementation library (tested with webgpu_dawn)
     - on iOS:
-        - all backends: Foundation, UIKit
-        - with SOKOL_METAL: Metal, MetalKit
+        - all backends: Foundation, UIKit, QuartzCore
+        - with SOKOL_METAL: Metal, CoreGraphics
         - with SOKOL_GLES3: OpenGLES, GLKit
     - on Linux:
         - all backends: X11, Xi, Xcursor, dl, pthread, m
         - with SOKOL_GLCORE: GL
         - with SOKOL_GLES3: GLESv2
         - with SOKOL_WGPU: a WebGPU implementation library (tested with webgpu_dawn)
+        - with SOKOL_VULKAN: vulkan
         - with EGL: EGL
     - on Android: GLESv3, EGL, log, android
     - on Windows:
         - with MSVC or Clang: library dependencies are defined via `#pragma comment`
         - with SOKOL_WGPU: a WebGPU implementation library (tested with webgpu_dawn)
+        - with SOKOL_VULKAN:
+            - install the Vulkan SDK
+            - set a header search path to $VULKAN_SDK/Include
+            - set a library search path to $VULKAN_SDK/Lib
+            - link with vulkan-1.lib
         - with MINGW/MSYS2 gcc:
             - compile with '-mwin32' so that _WIN32 is defined
             - link with the following libs: -lkernel32 -luser32 -lshell32
@@ -93,6 +100,11 @@ package sokol_app
 
     On Linux, you also need to use the -pthread compiler and linker option, otherwise weird
     things will happen, see here for details: https://github.com/floooh/sokol/issues/376
+
+    For Linux+Vulkan install the following packages (or equivalents):
+        - libvulkan-dev
+        - vulkan-validationlayers
+        - vulkan-tools
 
     On macOS and iOS, the implementation must be compiled as Objective-C.
 
@@ -116,55 +128,57 @@ package sokol_app
 
     FEATURE/PLATFORM MATRIX
     =======================
-                        | Windows | macOS | Linux |  iOS  | Android |  HTML5
-    --------------------+---------+-------+-------+-------+---------+--------
-    gl 4.x              | YES     | YES   | YES   | ---   | ---     |  ---
-    gles3/webgl2        | ---     | ---   | YES(2)| YES   | YES     |  YES
-    metal               | ---     | YES   | ---   | YES   | ---     |  ---
-    d3d11               | YES     | ---   | ---   | ---   | ---     |  ---
-    webgpu              | YES(4)  | YES(4)| YES(4)| NO    | NO      |  YES
-    noapi               | YES     | TODO  | TODO  | ---   | TODO    |  ---
-    KEY_DOWN            | YES     | YES   | YES   | SOME  | TODO    |  YES
-    KEY_UP              | YES     | YES   | YES   | SOME  | TODO    |  YES
-    CHAR                | YES     | YES   | YES   | YES   | TODO    |  YES
-    MOUSE_DOWN          | YES     | YES   | YES   | ---   | ---     |  YES
-    MOUSE_UP            | YES     | YES   | YES   | ---   | ---     |  YES
-    MOUSE_SCROLL        | YES     | YES   | YES   | ---   | ---     |  YES
-    MOUSE_MOVE          | YES     | YES   | YES   | ---   | ---     |  YES
-    MOUSE_ENTER         | YES     | YES   | YES   | ---   | ---     |  YES
-    MOUSE_LEAVE         | YES     | YES   | YES   | ---   | ---     |  YES
-    TOUCHES_BEGAN       | ---     | ---   | ---   | YES   | YES     |  YES
-    TOUCHES_MOVED       | ---     | ---   | ---   | YES   | YES     |  YES
-    TOUCHES_ENDED       | ---     | ---   | ---   | YES   | YES     |  YES
-    TOUCHES_CANCELLED   | ---     | ---   | ---   | YES   | YES     |  YES
-    RESIZED             | YES     | YES   | YES   | YES   | YES     |  YES
-    ICONIFIED           | YES     | YES   | YES   | ---   | ---     |  ---
-    RESTORED            | YES     | YES   | YES   | ---   | ---     |  ---
-    FOCUSED             | YES     | YES   | YES   | ---   | ---     |  YES
-    UNFOCUSED           | YES     | YES   | YES   | ---   | ---     |  YES
-    SUSPENDED           | ---     | ---   | ---   | YES   | YES     |  TODO
-    RESUMED             | ---     | ---   | ---   | YES   | YES     |  TODO
-    QUIT_REQUESTED      | YES     | YES   | YES   | ---   | ---     |  YES
-    IME                 | TODO    | TODO? | TODO  | ???   | TODO    |  ???
-    key repeat flag     | YES     | YES   | YES   | ---   | ---     |  YES
-    windowed            | YES     | YES   | YES   | ---   | ---     |  YES
-    fullscreen          | YES     | YES   | YES   | YES   | YES     |  YES(3)
-    mouse hide          | YES     | YES   | YES   | ---   | ---     |  YES
-    mouse lock          | YES     | YES   | YES   | ---   | ---     |  YES
-    set cursor type     | YES     | YES   | YES   | ---   | ---     |  YES
-    screen keyboard     | ---     | ---   | ---   | YES   | TODO    |  YES
-    swap interval       | YES     | YES   | YES   | YES   | TODO    |  YES
-    high-dpi            | YES     | YES   | TODO  | YES   | YES     |  YES
-    clipboard           | YES     | YES   | YES   | ---   | ---     |  YES
-    MSAA                | YES     | YES   | YES   | YES   | YES     |  YES
-    drag'n'drop         | YES     | YES   | YES   | ---   | ---     |  YES
-    window icon         | YES     | YES(1)| YES   | ---   | ---     |  YES
+                        | Windows | macOS | Linux  |  iOS  | Android | HTML5
+    --------------------+---------+-------+--------+-------+---------+-------
+    gl 4.x              | YES     | YES   | YES    | ---   | ---     | ---
+    gles3/webgl2        | ---     | ---   | YES(2) | YES   | YES     | YES
+    metal               | ---     | YES   | ---    | YES   | ---     | ---
+    d3d11               | YES     | ---   | ---    | ---   | ---     | ---
+    webgpu              | YES(4)  | YES(4)| YES(4) | ---   | ---     | YES
+    vulkan              | YES(7)  | ---   | YES(7) | ---   | ---     | ---
+    noapi               | YES     | TODO  | TODO   | ---   | ---     | ---
+    key+char events     | YES     | YES   | YES    | ---   | ---     | YES
+    mouse events        | YES     | YES   | YES    | ---   | ---     | YES
+    touch events        | ---     | ---   | ---    | YES   | YES     | TES
+    resized event       | YES     | YES   | YES    | YES   | YES     | YES
+    iconifed/restored   | YES     | YES   | YES    | ---   | ---     | ---
+    focused/unfocused   | YES     | YES   | YES    | ---   | ---     | YES
+    suspended/resumed   | ---     | ---   | ---    | YES   | YES     | TODO
+    programmatic quit   | YES     | YES   | YES    | ---   | YES     | YES
+    key repeat flag     | YES     | YES   | YES    | ---   | ---     | YES
+    windowed            | YES     | YES   | YES    | ---   | ---     | YES
+    fullscreen          | YES     | YES   | YES    | YES   | YES     | YES(3)
+    depth format        | YES     | YES   | YES    | YES   | YES     | YES
+    mouse hide          | YES     | YES   | YES    | ---   | ---     | YES
+    mouse lock          | YES     | YES   | YES    | ---   | ---     | YES
+    set cursor type     | YES     | YES   | YES    | ---   | ---     | YES
+    screen keyboard     | ---     | ---   | ---    | YES   | ---     | YES
+    high-dpi            | YES     | YES   | TODO   | YES   | YES     | YES
+    clipboard           | YES     | YES   | YES    | ---   | ---     | YES
+    MSAA                | YES     | YES   | YES    | YES   | YES     | YES
+    drag'n'drop         | YES     | YES   | YES    | ---   | ---     | YES
+    window icon         | YES     | YES(1)| YES    | ---   | ---     | YES
+    srgb framebuffer    | YES     | YES   | YES    | YES   | YES     | YES(5)
+    hdr framebuffer     | ---     | YES(6)| ---    | YES(6)| ---     | YES(5)
+    composite mode      | ---     | YES(6)| ---    | ---   | ---     | YES
+    disable vsync       | YES     | ---(8)| YES    | ---   | ---     | ---
+    swap interval       | YES(10) | YES(9)| YES(10)| YES   | ---     |
 
     (1) macOS has no regular window icons, instead the dock icon is changed
     (2) supported with EGL only (not GLX)
     (3) fullscreen in the browser not supported on iphones
     (4) WebGPU on native desktop platforms should be considered experimental
         and mainly useful for debugging and benchmarking
+    (5) only supported on WebGPU, but not WebGL2
+    (6) only supported on Metal, but not GL/GLES3
+    (7) Vulkan support is highly experimental and has serious frame pacing
+        issues on Windows+NVIDIA with FIFO presentation mode
+    (8) on macOS+Metal, rendering is currently always vsync-throttled
+        because CADisplayLink drives the frame loop, and this doesn't allow
+        running faster than vsync, on macOS+GL, setting the swap interval
+        has no effect since macOS 13
+    (9) on macOS+GL, setting the swap interval has no effect since macOS 13
+    (10) swap interval not supported on Vulkan
 
     STEP BY STEP
     ============
@@ -277,8 +291,11 @@ package sokol_app
             in more strongly typed languages than C and C++.
 
         double sapp_frame_duration(void)
-            Returns the frame duration in seconds averaged over a number of
-            frames to smooth out any jittering spikes.
+            Returns a smoothed frame duration.
+
+        double sapp_frame_duration_unfiltered(void)
+            Returns the unfiltered frame duration with varying degree of
+            jitter (depending on platform and backend).
 
         int sapp_color_format(void)
         int sapp_depth_format(void)
@@ -363,8 +380,9 @@ package sokol_app
             whether the GL context is a GLES context
 
         const void* sapp_android_get_native_activity(void);
-            On Android, get the native activity ANativeActivity pointer, otherwise
-            a null pointer.
+        const void* sapp_android_get_native_window(void);
+            On Android, get the native activity ANativeActivity pointer,
+            or native window ANativeWindow pointer, otherwise a null pointer.
 
     --- Implement the frame-callback function, this function will be called
         on the same thread as the init callback, but might be on a different
@@ -393,9 +411,9 @@ package sokol_app
         forwarded for further handling to the operating system, call
         sapp_consume_event() from inside the event handler (NOTE that
         this behaviour is currently only implemented for some HTML5
-        events, support for other platforms and event types will
-        be added as needed, please open a GitHub ticket and/or provide
-        a PR if needed).
+        events and for tvOS key events (to allow menu button passthrough).
+        Support for other platforms and event types will be added as needed,
+        please open a GitHub ticket and/or provide a PR if needed).
 
         NOTE: Do *not* call any 3D API rendering functions in the event
         callback function, since the 3D API context may not be active when the
@@ -790,7 +808,7 @@ package sokol_app
     'Graceful exit' means that the application-provided cleanup callback will
     be called before the application quits.
 
-    On native desktop platforms sokol_app.h provides more control over the
+    On native desktop platforms and Android sokol_app.h provides more control over the
     application-quit-process. It's possible to initiate a 'programmatic quit'
     from the application code, and a quit initiated by the application user can
     be intercepted (for instance to show a custom dialog box).
@@ -857,6 +875,25 @@ package sokol_app
     when running on the web platform:
 
         https://floooh.github.io/sokol-html5/wasm/imgui-highdpi-sapp.html
+
+    On Android, pressing the Back button or performing the 'Back Gesture'
+    sends an SAPP_EVENTTYPE_ANDROID_BACK event. If the event isn't consumed
+    via sapp_consume_event(), Android's default Back button behaviour is
+    invoked (since Android 12 this moves the app into the background and
+    in older Android versions the app is quit). To implement a custom
+    Back button behaviour (for instance a 'Really Quit?' dialog), first
+    call `sapp_consume_event()` in the sokol-app event handler on the
+    `SAPP_EVENTTYPE_ANDROID_BACK` event to switch off the default behaviour,
+    then call either `sapp_request_quit()` which will trigger the regular
+    quit-requested flow described above (this may be more useful for
+    cross-platform apps), or open the dialog directly and then call
+    `sapp_quit()` in its Ok button handler.
+
+    NOTE: when targeting Android 16 (API level 36) or later, the Back button
+    is no longer delivered as key event unless 'predictive back' is disabled
+    in the AndroidManifest.xml via:
+
+        <application ... android:enableOnBackInvokedCallback="false">
 
     FULLSCREEN
     ==========
@@ -1375,11 +1412,11 @@ when ODIN_OS == .Windows {
             }
         } else {
             when ODIN_ARCH == .arm64 {
-                when DEBUG { foreign import sokol_app_clib { "sokol_app_macos_arm64_metal_debug.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework","system:MetalKit.framework" } }
-                else       { foreign import sokol_app_clib { "sokol_app_macos_arm64_metal_release.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework","system:MetalKit.framework" } }
+                when DEBUG { foreign import sokol_app_clib { "sokol_app_macos_arm64_metal_debug.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework" } }
+                else       { foreign import sokol_app_clib { "sokol_app_macos_arm64_metal_release.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework" } }
             } else {
-                when DEBUG { foreign import sokol_app_clib { "sokol_app_macos_x64_metal_debug.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework","system:MetalKit.framework" } }
-                else       { foreign import sokol_app_clib { "sokol_app_macos_x64_metal_release.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework","system:MetalKit.framework" } }
+                when DEBUG { foreign import sokol_app_clib { "sokol_app_macos_x64_metal_debug.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework" } }
+                else       { foreign import sokol_app_clib { "sokol_app_macos_x64_metal_release.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework" } }
             }
         }
     }
@@ -1410,6 +1447,10 @@ when ODIN_OS == .Windows {
 
 @(default_calling_convention="c", link_prefix="sapp_")
 foreign sokol_app_clib {
+    // get runtime environment information
+    get_environment :: proc() -> Environment ---
+    // acquire swapchain info for the next swapchain render pass, call exactly once per frame
+    acquire_swapchain :: proc() -> Swapchain ---
     // returns true after sokol-app has been initialized
     isvalid :: proc() -> bool ---
     // returns the current framebuffer width in pixels
@@ -1470,6 +1511,8 @@ foreign sokol_app_clib {
     frame_count :: proc() -> u64 ---
     // get an averaged/smoothed frame duration in seconds
     frame_duration :: proc() -> f64 ---
+    // get 'raw' unfiltered frame duration in seconds
+    frame_duration_unfiltered :: proc() -> f64 ---
     // write string into clipboard
     set_clipboard_string :: proc(str: cstring)  ---
     // read string from clipboard (usually during SAPP_EVENTTYPE_CLIPBOARD_PASTED)
@@ -1484,10 +1527,6 @@ foreign sokol_app_clib {
     get_dropped_file_path :: proc(#any_int index: c.int) -> cstring ---
     // special run-function for SOKOL_NO_ENTRY (in standard mode this is an empty stub)
     run :: proc(#by_ptr desc: Desc)  ---
-    // get runtime environment information
-    get_environment :: proc() -> Environment ---
-    // get current frame's swapchain information (call once per frame!)
-    get_swapchain :: proc() -> Swapchain ---
     // EGL: get EGLDisplay object
     egl_get_display :: proc() -> rawptr ---
     // EGL: get EGLContext object
@@ -1518,6 +1557,8 @@ foreign sokol_app_clib {
     x11_get_display :: proc() -> rawptr ---
     // Android: get native activity handle
     android_get_native_activity :: proc() -> rawptr ---
+    // Android: get native window handle
+    android_get_native_window :: proc() -> rawptr ---
 }
 
 // misc constants
@@ -1559,6 +1600,7 @@ Event_Type :: enum i32 {
     QUIT_REQUESTED,
     CLIPBOARD_PASTED,
     FILES_DROPPED,
+    ANDROID_BACK,
 }
 
 /*
@@ -1852,7 +1894,10 @@ Allocator :: struct {
 Log_Item :: enum i32 {
     OK,
     MALLOC_FAILED,
+    SWAPCHAIN_DEPTHFORMAT_INVALID,
     MACOS_INVALID_NSOPENGL_PROFILE,
+    METAL_CREATE_SWAPCHAIN_DEPTH_TEXTURE_FAILED,
+    METAL_CREATE_SWAPCHAIN_MSAA_TEXTURE_FAILED,
     WIN32_LOAD_OPENGL32_DLL_FAILED,
     WIN32_CREATE_HELPER_WINDOW_FAILED,
     WIN32_HELPER_WINDOW_GETDC_FAILED,
@@ -1869,10 +1914,12 @@ Log_Item :: enum i32 {
     WIN32_WGL_OPENGL_PROFILE_NOT_SUPPORTED,
     WIN32_WGL_INCOMPATIBLE_DEVICE_CONTEXT,
     WIN32_WGL_CREATE_CONTEXT_ATTRIBS_FAILED_OTHER,
-    WIN32_D3D11_CREATE_DEVICE_AND_SWAPCHAIN_WITH_DEBUG_FAILED,
+    WIN32_D3D11_CREATE_DEVICE_WITH_DEBUG_FAILED,
+    WIN32_D3D11_CREATE_DEVICE_FAILED,
     WIN32_D3D11_GET_IDXGIFACTORY_FAILED,
     WIN32_D3D11_GET_IDXGIADAPTER_FAILED,
     WIN32_D3D11_QUERY_INTERFACE_IDXGIDEVICE1_FAILED,
+    WIN32_D3D11_CREATE_SWAPCHAIN_FAILED,
     WIN32_REGISTER_RAW_INPUT_DEVICES_FAILED_MOUSE_LOCK,
     WIN32_REGISTER_RAW_INPUT_DEVICES_FAILED_MOUSE_UNLOCK,
     WIN32_GET_RAW_INPUT_DATA_FAILED,
@@ -1935,6 +1982,8 @@ Log_Item :: enum i32 {
     ANDROID_NATIVE_ACTIVITY_ONCREATE,
     ANDROID_CREATE_THREAD_PIPE_FAILED,
     ANDROID_NATIVE_ACTIVITY_CREATE_SUCCESS,
+    ANDROID_CHOREOGRAPHER_ENABLED,
+    ANDROID_CHOREOGRAPHER_UNAVAILABLE,
     WGPU_DEVICE_LOST,
     WGPU_DEVICE_LOG,
     WGPU_DEVICE_UNCAPTURED_ERROR,
@@ -1951,6 +2000,10 @@ Log_Item :: enum i32 {
     WGPU_REQUEST_ADAPTER_STATUS_ERROR,
     WGPU_REQUEST_ADAPTER_STATUS_UNKNOWN,
     WGPU_CREATE_INSTANCE_FAILED,
+    VULKAN_DEBUG_GENERAL,
+    VULKAN_DEBUG_VALIDATION,
+    VULKAN_DEBUG_PERFORMANCE,
+    VULKAN_REQUIRED_INSTANCE_EXTENSION_FUNCTION_MISSING,
     VULKAN_ALLOC_DEVICE_MEMORY_NO_SUITABLE_MEMORY_TYPE,
     VULKAN_ALLOCATE_MEMORY_FAILED,
     VULKAN_CREATE_INSTANCE_FAILED,
@@ -1979,8 +2032,8 @@ Log_Item :: enum i32 {
 
     Defines the pixel format for swapchain surfaces.
 
-    NOTE: when using sokol_gfx.h do not assume that the underlying
-    values are compatible with sg_pixel_format!
+    NOTE: DO NOT directly cast this enum to sokol_gfx.h's sg_pixel_format,
+    the enum values are totally different!
 */
 Pixel_Format :: enum i32 {
     DEFAULT,
@@ -1988,7 +2041,8 @@ Pixel_Format :: enum i32 {
     RGBA8,
     SRGB8A8,
     BGRA8,
-    SBGRA8,
+    SBGR8A8,
+    RGBA16F,
     DEPTH,
     DEPTH_STENCIL,
 }
@@ -2025,6 +2079,7 @@ Wgpu_Environment :: struct {
 }
 
 Vulkan_Environment :: struct {
+    instance : rawptr,
     physical_device : rawptr,
     device : rawptr,
     queue : rawptr,
@@ -2042,11 +2097,12 @@ Environment :: struct {
 /*
     sapp_swapchain
 
-    Provides swapchain information for the current frame to the outside
-    world via a call to sapp_get_swapchain().
+    Provides swapchain information for the next swapchain render pass,
+    result of sapp_acquire_swapchain()
 
-    NOTE: sapp_get_swapchain() must be called exactly once per frame since
-    on some backends it will also acquire the next swapchain image.
+    NOTE: sapp_acquire_swapchain() must be called exactly once per frame,
+    and ideally right before the swapchain render pass (e.g. not earlier
+    in the frame).
 
     NOTE: when using sokol_gfx.h, don't assume that the sapp_swapchain struct
     has the same memory layout as sg_swapchain! Use the sokol_log.h helper
@@ -2087,6 +2143,7 @@ Gl_Swapchain :: struct {
 }
 
 Swapchain :: struct {
+    invalid : bool,
     width : c.int,
     height : c.int,
     sample_count : c.int,
@@ -2097,6 +2154,19 @@ Swapchain :: struct {
     wgpu : Wgpu_Swapchain,
     vulkan : Vulkan_Swapchain,
     gl : Gl_Swapchain,
+}
+
+/*
+    sapp_composite_mode
+
+    Preferred composition mode for the framebuffer surface with background.
+    This is a highly optional feature and may only be fully implemented
+    on the web APIs (WebGL2 and WebGPU)
+*/
+Composite_Mode :: enum i32 {
+    DEFAULT,
+    OPAQUE,
+    PREMULTIPLIED,
 }
 
 /*
@@ -2132,7 +2202,6 @@ Html5_Desc :: struct {
     canvas_selector : cstring,
     canvas_resize : bool,
     preserve_drawing_buffer : bool,
-    premultiplied_alpha : bool,
     ask_leave_site : bool,
     update_document_title : bool,
     bubble_mouse_events : bool,
@@ -2148,6 +2217,14 @@ Ios_Desc :: struct {
     keyboard_resizes_canvas : bool,
 }
 
+Metal_Desc :: struct {
+    disable_display_sync : bool,
+}
+
+Android_Desc :: struct {
+    native_event_cb : proc "c" (a0: rawptr) -> bool,
+}
+
 Desc :: struct {
     init_cb : proc "c" (),
     frame_cb : proc "c" (),
@@ -2160,11 +2237,15 @@ Desc :: struct {
     event_userdata_cb : proc "c" (a0: ^Event, a1: rawptr),
     width : c.int,
     height : c.int,
+    depth_format : Pixel_Format,
+    composite_mode : Composite_Mode,
     sample_count : c.int,
     swap_interval : c.int,
+    srgb : bool,
+    hdr : bool,
+    disable_vsync : bool,
     high_dpi : bool,
     fullscreen : bool,
-    alpha : bool,
     window_title : cstring,
     enable_clipboard : bool,
     clipboard_size : c.int,
@@ -2175,9 +2256,11 @@ Desc :: struct {
     allocator : Allocator,
     logger : Logger,
     gl : Gl_Desc,
+    metal : Metal_Desc,
     win32 : Win32_Desc,
     html5 : Html5_Desc,
     ios : Ios_Desc,
+    android : Android_Desc,
 }
 
 /*

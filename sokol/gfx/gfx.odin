@@ -71,17 +71,33 @@ package sokol_gfx
     - on iOS with GL: OpenGLES
     - on Linux with EGL: GL or GLESv2
     - on Linux with GLX: GL
+    - on Linux with Vulkan: vulkan
     - on Android: GLESv3, log, android
-    - on Windows with the MSVC or Clang toolchains: no action needed, libs are defined in-source via pragma-comment-lib
-    - on Windows with MINGW/MSYS2 gcc: compile with '-mwin32' so that _WIN32 is defined
-        - with the D3D11 backend: -ld3d11
+    - on Windows:
+        - with D3D11:
+            - on MSVC or Clang: no action needed, libs are defined in-source via pragma-comment-lib
+            - on MINGW/MSYS2 gcc: compile with '-mwin32' so that _WIN32 is defined and link with -ld3d11
+        - with GL: no linking needed since sokol_gfx.h comes with its own GL loader on Windows
+        - with Vulkan: explicitly link with vulkan-1 (this is explicit in case you want to use
+          your own Vulkan loader)
 
     On macOS and iOS, the implementation must be compiled as Objective-C.
+
+    For Linux+Vulkan install the following packages (or equivalents):
+        - libvulkan-dev
+        - vulkan-validationlayers
+        - vulkan-tools
+
+    For Windows+Vulkan install the Vulkan SDK and in your build system:
+        - add a header search path to $ENV{VULKAN_SDK}/Include
+        - add a link search path to $ENV{VULKAN_SDK}/Env
 
     On Emscripten:
         - for WebGL2: add the linker option `-s USE_WEBGL2=1`
         - for WebGPU: compile and link with `--use-port=emdawnwebgpu`
           (for more exotic situations, read: https://dawn.googlesource.com/dawn/+/refs/heads/main/src/emdawnwebgpu/pkg/README.md)
+          NOTE that you may also need to pass `-sDEFAULT_TO_CXX` to the Emscripten
+          linker when using emdaenwebgpu in C projects.
 
     sokol_gfx DOES NOT:
     ===================
@@ -156,8 +172,8 @@ package sokol_gfx
 
         To start an 'offscreen render pass' into sokol-gfx image objects, populate
         the sg_pass.attachments nested struct with attachment view objects
-        (1..4 color-attachment-views for to render into, a depth-stencil-attachment-view
-        to provide the depth-stencil-buffer, and optionally 1..4 resolve-attachment-views
+        (1..N color-attachment-views to render into, a depth-stencil-attachment-view
+        to provide the depth-stencil-buffer, and optionally 1..N resolve-attachment-views
         for an MSAA-resolve operation:
 
             sg_begin_pass(&(sg_pass){
@@ -169,7 +185,7 @@ package sokol_gfx
                 },
             });
 
-        To start a compute-pass, just set the .compute item to true:
+        To start a compute-pass, just set the .compute field to true:
 
             sg_begin_pass(&(sg_pass){ .compute = true });
 
@@ -204,9 +220,8 @@ package sokol_gfx
         indices in the currently bound index buffer. In case of non-indexed rendering
         base_element and num_elements specify vertices in the currently bound
         vertex-buffer(s). To perform instanced rendering, the rendering pipeline
-        must be setup for instancing (see sg_pipeline_desc below), a separate vertex buffer
-        containing per-instance data must be bound, and the num_instances parameter
-        must be > 1.
+        must be setup for instancing (see sg_pipeline_desc below) and the num_instances
+        parameter must be > 1.
 
         Alternatively, call:
 
@@ -214,8 +229,8 @@ package sokol_gfx
 
         to provide a base-vertex and/or base-instance which allows to render
         from different sections of a vertex buffer without rebinding the
-        vertex buffer with a different offset. Note that the `sg_draw_ex()`
-        only has limited portability on OpenGL, check the sg_limits struct
+        vertex buffer with a different offset. Note that `sg_draw_ex()`
+        only has limited portability on OpenGL, check the sg_features struct
         members .draw_base_vertex and .draw_base_instance for runtime support,
         those are generally true on non-GL-backends, and on GL the feature
         flags are set according to the GL version:
@@ -225,12 +240,21 @@ package sokol_gfx
             - on GLES3.x, base_vertex is only supported since GLES3.2
               (e.g. not supported on WebGL2)
 
-    --- ...or kick of a dispatch call to invoke a compute shader workload:
+    --- ...or kick off a dispatch call to invoke a compute shader workload:
 
             sg_dispatch(int num_groups_x, int num_groups_y, int num_groups_z)
 
         The dispatch args define the number of 'compute workgroups' processed
         by the currently applied compute shader.
+
+    --- on backends with compute support, indirect-draw or -dispatch is
+        supported via
+
+            sg_draw_indirect(sg_buffer buf, int offset)
+            sg_dispatch_indirect(sg_buffer buf, int offset)
+
+        For details on indirect-draw/dispatch see the doc section
+        'ON INDIRECT DRAW AND DISPATCH'.
 
     --- finish the current pass with:
 
@@ -275,77 +299,65 @@ package sokol_gfx
         Note that sg_begin_pass() will reset both the viewport and scissor
         rectangles to cover the entire framebuffer.
 
-    --- to update (overwrite) the content of buffer and image resources, call:
+    --- to populate immutable buffers and images after creation, call:
 
-            sg_update_buffer(sg_buffer buf, const sg_range* data)
-            sg_update_image(sg_image img, const sg_image_data* data)
+            sg_write_buffer_unsealed(const sg_write_buffer_desc* desc)
+            sg_write_image_unsealed(const sg_write_image_desc* desc)
 
-        Buffers and images to be updated must have been created with
-        sg_buffer_desc.usage.dynamic_update or .stream_update.
+        These are more flexible alternatives to passing the content in the
+        sg_make_buffer or sg_make_image calls. To use these write-unsealed
+        calls, create the buffers and images with usage `desc.usage.write_unsealed = true`,
+        which creates the resource in 'unsealed resource state'.
+        The `sg_write_*_unsealed` functions can only be called on resources
+        in unsealed state. After all data has been initialized, call the
+        functions `sg_seal_buffer()` or `sg_seal_image()` to transition the
+        resource from unsealed into valid state. For more details see the
+        doc section `ON POPULATING IMMUTABLE RESOURCES` below.
 
-        Only one update per frame is allowed for buffer and image resources when
-        using the sg_update_*() functions. The rationale is to have a simple
-        protection from the CPU scribbling over data the GPU is currently
-        using, or the CPU having to wait for the GPU
+    --- to write 'transient' data from the CPU side that's 'consumed'
+        in the same frame by the GPU side (e.g. the data doesn't need
+        to survive into the next frame):
 
-        Buffer and image updates can be partial, as long as a rendering
-        operation only references the valid (updated) data in the
-        buffer or image.
+            sg_write_buffer_transient(const sg_write_buffer_desc* desc);
+            sg_write_image_transient(const sg_write_image_desc* desc);
 
-    --- to append a chunk of data to a buffer resource, call:
+        The buffer and image objects which are the destination of
+        write-transient calls must have been created with
+        `.usage.write_transient = true` and cannot be pass attachments.
 
-            int sg_append_buffer(sg_buffer buf, const sg_range* data)
+        Multiple calls to the write-transient functions are allowed in a frame
+        to incrementally populate the resource, but only until the resource is bound
+        or used as a copy source.
+        After a resource has been used in a frame it cannot be written to until
+        the next frame.
 
-        The difference to sg_update_buffer() is that sg_append_buffer()
-        can be called multiple times per frame to append new data to the
-        buffer piece by piece, optionally interleaved with draw calls referencing
-        the previously written data.
+        Expect that data written with the write-transient functions will not
+        survive into the next frame, e.g. all data written by the CPU is
+        expected to be 'consumed' by the GPU in the same frame. Trying to bind a
+        write-transient buffer or image that hasn't been written to in the same
+        frame is a validation layer error. Calling a write-transient function on
+        a resource that isn't used for rendering or compute in the same frame is
+        allowed but pointless (because the written data will not persist).
 
-        sg_append_buffer() returns a byte offset to the start of the
-        written data, this offset can be assigned to
-        sg_bindings.vertex_buffer_offsets[n] or
-        sg_bindings.index_buffer_offset
+    --- to copy data between resources, call one of the `sg_copy_*` funcs:
 
-        Code example:
+            sg_copy_buffer_to_buffer(const sg_copy_buffer_to_buffer_desc* desc);
+            sg_copy_buffer_to_image(const sg_copy_buffer_to_image_desc* desc);
+            sg_copy_image_to_image(const sg_copy_image_to_image_desc* desc);
 
-        for (...) {
-            const void* data = ...;
-            const int num_bytes = ...;
-            int offset = sg_append_buffer(buf, &(sg_range) { .ptr=data, .size=num_bytes });
-            bindings.vertex_buffer_offsets[0] = offset;
-            sg_apply_pipeline(pip);
-            sg_apply_bindings(&bindings);
-            sg_apply_uniforms(...);
-            sg_draw(...);
-        }
+        The source resource must have been created with usage .copy_src and
+        the destination resource must have been created with usage .copy_dst.
 
-        A buffer to be used with sg_append_buffer() must have been created
-        with sg_buffer_desc.usage.dynamic_update or .stream_update.
+        There are a few backend-specific caveats, for more information see
+        the section ON COPYING DATA BETWEEN RESOURCES.
 
-        If the application appends more data to the buffer then fits into
-        the buffer, the buffer will go into the "overflow" state for the
-        rest of the frame.
+    --- to write CPU-side data persistently into buffer and image resources,
+        use a combination of sg_write_buffer_transient() into a 'staging buffer',
+        followed by an sg_copy_* call to perform a copy from the staging
+        buffer into the destination resource.
 
-        Any draw calls attempting to render an overflown buffer will be
-        silently dropped (in debug mode this will also result in a
-        validation error).
-
-        You can also check manually if a buffer is in overflow-state by calling
-
-            bool sg_query_buffer_overflow(sg_buffer buf)
-
-        You can manually check to see if an overflow would occur before adding
-        any data to a buffer by calling
-
-            bool sg_query_buffer_will_overflow(sg_buffer buf, size_t size)
-
-        NOTE: Due to restrictions in underlying 3D-APIs, appended chunks of
-        data will be 4-byte aligned in the destination buffer. This means
-        that there will be gaps in index buffers containing 16-bit indices
-        when the number of indices in a call to sg_append_buffer() is
-        odd. This isn't a problem when each call to sg_append_buffer()
-        is associated with one draw call, but will be problematic when
-        a single indexed draw call spans several appended chunks of indices.
+        For more information on uploading data persistently into resources see
+        the section ON UPLOADING PERSISTENT DATA INTO RESOURCES.
 
     --- to check at runtime for optional features, limits and pixelformat support,
         call:
@@ -362,7 +374,7 @@ package sokol_gfx
 
     --- you can inspect the original sg_desc structure handed to sg_setup()
         by calling sg_query_desc(). This will return an sg_desc struct with
-        the default values patched in instead of any zero-initialized values
+        the default values patched in for any zero-initialized values
 
     --- you can get a desc struct matching the creation attributes of a
         specific resource object via:
@@ -429,25 +441,28 @@ package sokol_gfx
 
             sg_backend sg_query_backend(void)
 
+    --- you can check if sokol_gfx.h is currently inside a pass, and what
+        pass type via:
+
+            sg_pass_state sg_query_pass_state(void)
+
     --- call the following helper functions to compute the number of
         bytes in a texture row or surface for a specific pixel format.
         These functions might be helpful when preparing image data for consumption
-        by sg_make_image() or sg_update_image():
+        by sg_make_image() or the sg_write_image_*() functions:
 
-            int sg_query_row_pitch(sg_pixel_format fmt, int width, int int row_align_bytes);
+            int sg_query_row_pitch(sg_pixel_format fmt, int width, int row_align_bytes);
             int sg_query_surface_pitch(sg_pixel_format fmt, int width, int height, int row_align_bytes);
 
-        Width and height are generally in number pixels, but note that 'row' has different meaning
+        Width and height are generally in number of pixels, but note that 'row' has different meaning
         for uncompressed vs compressed pixel formats: for uncompressed formats, a row is identical
-        with a single line if pixels, while in compressed formats, one row is a line of *compression blocks*.
+        with a single line of pixels, while in compressed formats, one row is a line of *compression blocks*.
 
         This is why calling sg_query_surface_pitch() for a compressed pixel format and height
         N, N+1, N+2, ... may return the same result.
 
-        The row_align_bytes parameter is for added flexibility. For image data that goes into
-        the sg_make_image() or sg_update_image() this should generally be 1, because these
-        functions take tightly packed image data as input no matter what alignment restrictions
-        exist in the backend 3D APIs.
+        The row_align_bytes parameter is for added flexibility. For tightly packed image
+        this should generally be 1, otherwise the row pitch in bytes.
 
     ON INITIALIZATION:
     ==================
@@ -463,8 +478,8 @@ package sokol_gfx
                 - the max overall size of uniform data that can be
                   updated per frame, including a worst-case alignment
                   per uniform update (this worst-case alignment is 256 bytes)
-                - the max size of all dynamic resource updates (sg_update_buffer,
-                  sg_append_buffer and sg_update_image) per frame
+                - the max size of all transient resource updates
+                  (sg_write_buffer/image_transient per frame
                 - the max number of compute-dispatch calls in a compute pass
             Not all of those limit values are used by all backends, but it is
             good practice to provide them none-the-less.
@@ -544,6 +559,12 @@ package sokol_gfx
                 - if MSAA is used, an multisampled MTLTexture where
                   rendering goes into
                 - an optional MTLTexture for the depth/stencil buffer
+
+    A sg_swapchain struct provided to sg_begin_pass() can indicate that the
+    swapchain is in an 'invalid state' via the boolean `sg_swapchain.invalid`.
+    When this flag is set, all other sg_swapchain members must be zeroed.
+    An invalid swapchain will cause all rendering operations in that pass
+    to be silently skipped.
 
     It's recommended that you create a helper function which returns an
     initialized sg_swapchain struct by value. This can then be directly plugged
@@ -802,7 +823,7 @@ package sokol_gfx
     storage images by running compute shader code on
     the GPU. Updating storage resources with a compute shader will almost always
     be more efficient than computing the same data on the CPU and then uploading
-    it via `sg_update_buffer()` or `sg_update_image()`.
+    it via `sg_write_buffer/image_transient()`.
 
     NOTE: compute passes are only supported on the following platforms and
     backends:
@@ -920,7 +941,7 @@ package sokol_gfx
           '#version 310 es' syntax (version 310 is required for storage buffer and
           compute shader support, but note that this is not supported on WebGL2)
         - for the D3D11 backend, shaders can be provided as source or binary
-          blobs, the source code should be in HLSL4.0 (for compatibility with old
+          blobs, the source code can be in HLSL4.0 (for compatibility with old
           low-end GPUs) or preferably in HLSL5.0 syntax, note that when
           shader source code is provided for the D3D11 backend, sokol-gfx will
           dynamically load 'd3dcompiler_47.dll'
@@ -1006,26 +1027,29 @@ package sokol_gfx
                 (in HLSL, readonly storage buffers and texture share the same bind space)
                 - Metal/MSL: the texture bind slot N (`[[texture(N)]]`) where N is 0..31
                 (the bind slot must not collide with storage image bindings on the same stage)
-                - WebGPU/WGSL: the binding N in `@group(0) @binding(N)` where N is 0..127
+                - WebGPU/WGSL: the binding N in `@group(1) @binding(N)` where N is 0..127
 
         2. Storage buffer bindings with the following properties:
             - the shader stage of the storage buffer
             - a boolean 'readonly' flag, this is used for validation and hazard
-            tracking in some 3D backends. Note that in render passes, only
-            readonly storage buffer bindings are allowed. In compute passes, any
-            read/write storage buffer binding is assumed to be written to by the
-            compute shader.
+            tracking in some 3D backends. Note that in render passes, read/write
+            storage buffer bindings are only allowed in fragment shaders. Only
+            use read/write storage buffer bindings when actually writing to the
+            storage buffer in shaders, otherwise use readonly bindings.
             - a backend-specific bind slot:
                 - D3D11/HLSL:
                     - for readonly storage buffer bindings: the texture register N
                     (`register(tN)`) where N is 0..31 (in HLSL, readonly storage
                     buffers and textures share the same bind space for
                     'shader resource views')
-                    - for read/write storage buffer buffer bindings: the UAV register N
-                    (`register(uN)`) where N is 0..31 (in HLSL, readwrite storage
-                    buffers use their own bind space for 'unordered access views')
+                    - for read/write storage buffer bindings in compute shaders:
+                    the UAV register N (`register(uN)`) where N is 0..31
+                    - for read/write storage buffer bindings in fragment shaders:
+                    the UAV register N (`register(uN)`) where N must be offset
+                    by the number of color attachments (e.g. for the normal
+                    case of 1 color attachment, N must be 1..31)
                 - Metal/MSL: the buffer bind slot N (`[[buffer(N)]]`) where N is 8..23
-                - WebGPU/WGSL: the binding N in `@group(0) @binding(N)` where N is 0..127
+                - WebGPU/WGSL: the binding N in `@group(1) @binding(N)` where N is 0..127
                 - GL/GLSL: the buffer binding N in `layout(binding=N)`
                   where N is 0..sg_limits.max_storage_buffer_bindings_per_stage
             - note that storage buffer bindings are not supported on all backends
@@ -1064,9 +1088,9 @@ package sokol_gfx
             - SG_SAMPLERTYPE_NONFILTERING,
             - SG_SAMPLERTYPE_COMPARISON,
         - a backend-specific bind slot:
-            - D3D11/HLSL: the sampler register N (`register(sN)`) where N is 0..SG_MAX_SAMPLER_BINDINGS
-            - Metal/MSL: the sampler bind slot N (`[[sampler(N)]]`) where N is 0..SG_MAX_SAMPLER_BINDINGS
-            - WebGPU/WGSL: the binding N in `@group(0) @binding(N)` where N is 0..127
+            - D3D11/HLSL: the sampler register N (`register(sN)`) where N is 0..(SG_MAX_SAMPLER_BINDSLOTS-1)
+            - Metal/MSL: the sampler bind slot N (`[[sampler(N)]]`) where N is 0..(SG_MAX_SAMPLER_BINDSLOTS-1)
+            - WebGPU/WGSL: the binding N in `@group(1) @binding(N)` where N is 0..127
 
     - An array of 'texture-sampler-pairs' used by the shader to sample textures,
       for D3D11, Metal and WebGPU this is used for validation purposes to check
@@ -1090,15 +1114,18 @@ package sokol_gfx
         - D3D11/HLSL:
             - separate bindslot space per shader stage
             - uniform block bindings (as cbuffer): `register(b0..b7)`
-            - texture- and readonly storage buffer bindings: `register(t0..t31)`
-            - read/write storage buffer and storage image bindings: `register(u0..u31)`
-            - samplers: `register(s0..s11)`
+            - texture- and readonly storage-buffer-bindings: `register(t0..t31)`
+            - read/write storage-buffer- and storage-image-bindings in
+              compute shaders: `register(u0..u31)`
+            - read/write storage-buffer-bindings in fragment shaders: `register(uN..u31)`
+              where N is >= the number of color attachments
+            - samplers: `register(s0..s13)`
         - Metal/MSL:
             - separate bindslot space per shader stage
             - uniform blocks: `[[buffer(0..7)]]`
             - storage buffers: `[[buffer(8..23)]]`
             - textures and storage image bindings: `[[texture(0..31)]]`
-            - samplers: `[[sampler(0..11)]]`
+            - samplers: `[[sampler(0..13)]]`
         - WebGPU/WGSL:
             - common bindslot space across shader stages
             - uniform blocks: `@group(0) @binding(0..15)`
@@ -1308,17 +1335,418 @@ package sokol_gfx
     to use the sokol-shdc shader cross-compiler tool!
 
 
+    ON POPULATING IMMUTABLE RESOURCES
+    =================================
+    There's two ways to initialize immutable resources (buffers and images)
+    with data:
+
+    1. directly in the sg_make_buffer and sg_make_image calls via the nested
+       structs sg_buffer_desc.data and sg_image_desc.data
+    2. after creation via the sg_write_buffer_unsealed and sg_write_image_unsealed
+       calls
+
+    Passing the initial data (i.e. point (1)) right into the sg_make_buffer and
+    sg_make_image functions is preferred when that data already exists as a data
+    blob with the right data layout in memory, e.g.:
+
+    ```c
+    uint8_t vertex_data[] = { ... };
+    const sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+        .data = SG_RANGE(vertex_data),
+    });
+    ```
+
+    ```c
+    uint8_t image_data[] = { ... };
+    const sg_image img = sg_make_image(&(sg_image_desc){
+        .data = SG_RANGE(image_data),
+        // ... more create options
+    });
+    ```
+
+    Using the 'write-unsealed' functions is a bit more effort but
+    much more flexible (especially for initializing image data).
+
+    The general procedure for initializing immutable resources after creation
+    is:
+
+    1. Create the resource in resource state 'unsealed' via the write_unsealed
+       usage flag:
+
+        For buffers:
+        ```c
+        const sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+            .usage.write_unsealed = true,
+            .size = buffer_size,
+        });
+
+        For images:
+        ```c
+        const sg_image img = sg_make_image(&(sg_image_desc){
+            .usage.write_unsealed = true,
+            // ...further image creation options
+        });
+        ```
+
+    2. Populate the unsealed resources with one or multiple write-unsealed
+       calls.
+
+        For buffers:
+        ```c
+        sg_write_buffer_unsealed(&(sg_write_buffer_desc){
+            .src = {
+                .data = {
+                    .ptr = src_data_ptr,
+                    .size = src_data_size,
+                },
+                .offset = ...,  // optional offset into src.data
+            },
+            .dst = {
+                .buffer = buf,
+                .offset = ...,  // optional offset into buffer
+            },
+            .size = ...,  // optional number of bytes to write
+        });
+        ```
+
+        You can usually omit `.src.offset`, `.dst.offset` and `.size`. In
+        that case all data pointed to by `.src.data` will be copied to the
+        start of the buffer, e.g. the simplest possible `sg_write_buffer_unsealed`
+        call looks like this:
+        ```c
+        uint8_t vertex_data[] = { ... };
+        sg_write_buffer_unsealed(&(sg_write_buffer_desc){
+            .src.data = SG_RANGE(vertex_data),
+            .dst.buffer = buf,
+        });
+        ```
+
+        For images the write-unsealed call works per mip-level:
+        ```c
+        sg_write_image_unsealed(&(sg_write_image_desc){
+            .src = {
+                .data = {
+                    .ptr = src_data_ptr,
+                    .size = src_data_size,
+                },
+                .offset = ...,          // optional offset into source data
+                .bytes_per_row = ...,   // optional bytes per row of source data
+                .bytes_per_slice = ..., // optional bytes per slice of source data
+            },
+            .dst = {
+                .image = img,
+                .mip_level = ...,       // the miplevel to write into
+                .x = ...,               // x position of region to write in pixels
+                .y = ...,               // y position of region to write in pixels
+                .slice = ...,           // array/cubemap/3d slice index to write to
+            },
+            .size = {
+                .width = ...,           // width in pixels of region to write in pixels
+                .height = ...,          // height in pixels of region to write in pixels
+                .num_slices = ...,      // number of array/cubemap/3d slices to write
+            },
+        });
+        ```
+
+        Most of the sg_write_image_unsealed options have useful defaults,
+        for instance to initialize the entire first mip level with data that's
+        tightly packed in memory the call looks much simpler:
+        ```c
+        uint8_t mip_data = { ... };
+        sg_write_image_unsealed(&(sg_write_image_desc){
+            .src.data = SG_RANGE(mip_data),
+            .dst.image = img,
+        });
+        ```
+
+    3. After all data has been written to the unsealed resources, 'seal'
+       the resource by calling:
+        ```c
+        sg_seal_buffer(buf);
+        sg_seal_image(img);
+        ```
+
+        This transitions the resource state from 'unsealed' to 'valid' and allows
+        the resource to be bound via the `sg_apply_bindings` call (technically
+        you can bind an unsealed resource, but this will cause the following
+        sg_draw/sg_dispatch calls to be silently ignored).
+
+        Once a resource has been sealed it can no longer be updated with CPU
+        data, e.g. it's not possible to transition a resource back from
+        'valid' to 'unsealed' resource state.
+
+    ON COPYING DATA BETWEEN RESOURCES
+    =================================
+    NOTE: all `sg_copy_*` functions must be called outside passes!
+
+    To copy data between buffers, call `sg_copy_buffer_to_buffer()`.
+
+        ```c
+        sg_copy_buffer_to_buffer(&(sg_copy_buffer_to_buffer_desc){
+            .src = {
+                .buffer = src_buffer,
+                .offset = src_offset_in_bytes,
+            },
+            .dst = {
+                .buffer = dst_buffer,
+                .offset = dst_offset_in_bytes,
+            },
+            .size = copy_size_in_bytes,
+        });
+        ```
+
+    The source buffer must have been created with `.usage.copy_src = true`,
+    and the destination buffer with `.usage.copy_dst = true`:
+
+        ```c
+        sg_buffer src_buf = sg_make_buffer(&(sg_buffer_desc){
+            .usage = {
+                .vertex_buffer = true,
+                .copy_src = true,
+            },
+            .data = { ... },
+        });
+
+        sg_buffer dst_buf = sg_make_buffer(&(sg_buffer_desc){
+            .usage = {
+                .vertex_buffer = true,
+                .copy_dst = true,
+            },
+            .size = ...,
+        });
+        ```
+
+    To copy data from a buffer into an image, call `sg_copy_buffer_to_image`:
+
+        ```c
+        sg_copy_buffer_to_image(&(sg_copy_buffer_to_image_desc){
+            // source buffer and image data layout
+            .src = {
+                .buffer = src_buf,
+                .offset = offset_in_bytes,
+                .bytes_per_row = ...,
+                .bytes_per_slice = ...,
+            },
+            // destination image, miplevel and location
+            .dst = {
+                .image = dst_img,
+                .mip_level = ...,
+                .x = ...,
+                .y = ...,
+                .slice = ...,
+            },
+            // size of region to copy in pixels
+            .size = {
+                .width = ...,
+                .height = ...,
+                .num_slices = ...,
+            },
+        });
+        ```
+
+    To copy data between two images, call `sg_copy_image_to_image`:
+
+        ```c
+        sg_copy_image_to_image(&(sg_copy_image_to_image_desc){
+            .src = {
+                .image = src_img,
+                .mip_level = ...,
+                .x = ...,
+                .y = ...,
+                .slice = ...,
+            },
+            .dst = {
+                .image = dst_img,
+                .mip_level = ...,
+                .x = ...,
+                .y = ...,
+                .slice = ...,
+            },
+            .size = {
+                .width = ...,
+                .height = ...,
+                .num_slices = ...,
+            },
+        });
+        ```
+
+    For detailed information on the parameter structs `sg_copy_buffer_to_buffer_desc`,
+    `sg_copy_buffer_to_image_desc` and `sg_copy_image_to_image_desc` (especially how
+    default values are populated), see the struct documentation headers.
+
+    Copying between resources comes with a lot of caveats caused by backend 3D API
+    restrictions (alignments, valid resource types, etc...). These detailed
+    requirements are listed in the struct documentation below, but for portable
+    code you'll at least need to be aware of the following 'dynamic' restrictions
+    that only trigger a validation check on certain backends:
+
+    - D3D11 does not support copying from D3D buffers into textures, this means
+      that sg_copy_buffer_to_image() is restricted to staging buffers as source
+      (created with .usage.staging_buffer) - e.g. on the D3D11 backend,
+      sg_copy_buffer_to_image() is *only* useful for uploading CPU-side data into
+      images. To check for this restriction at runtime, look at the feature flag
+      `sg_features.copy_buffer_to_image_relaxed_buffer_type`.  When this is true,
+      sg_copy_buffer_to_image() supports copying from regular non-staging buffer
+      types, when false, only `.usage.staging_buffer` buffers are supported.
+    - WebGPU requires `sg_copy_buffer_to_image_desc.src.bytes_per_row` to be
+      a multiple-of-256 when copying from a non-staging buffer (e.g. regular
+      GPU buffers like storage buffers). To check for this restriction at runtime,
+      look at the feature flag `sg_features.copy_buffer_to_image_relaxed_bytes_per_row`.
+      When true, the multiple-of-256 bytes restriction does not apply for source
+      buffers of any type. When false, the restriction applies for non-staging
+      buffers.
+    - WebGL2 has a restriction that a copy into a buffer with `.usage.index_buffer`
+      can only happen from a compatible source buffer which also must contain
+      index data (e.g. the source buffer must have been created with either
+      `.usage.index_buffer` or the special `.usage.staging_index_buffer`).
+      This restriction is gated by the common feature flag
+      `sg_features.separate_buffer_types` which also prevents 'multi-usage'
+      buffers (like combined vertex- and index-buffers).
+    - Also on WebGL2 and for the same reason, attempting to copy from an
+      index buffer into an image via `sg_copy_buffer_to_image` is prohibited
+    - On the Apple GL/GLES3 backends, when calling `sg_copy_buffer_to_image()`
+      from a non-staging buffer, the source buffer offset is ignored because
+      of a GL driver bug (which is unlikely to be fixed because
+      GL on macOS is long deprecated), sokol_gfx.h will log a one-time message
+      when the bug would be triggered. For copying from staging buffers, the
+      offset works because of a special workaround in the sokol-gfx GL backend
+      (staging buffers are actually heap memory allocations).
+    - On GL versions < 4.3 and GLES version < 3.2, copying from image to image
+      is only possible when the pixel format is renderable.
+
+
+    ON UPLOADING PERSISTENT DATA INTO RESOURCES
+    ===========================================
+    To upload CPU-side data into buffers and images (for instance to manage
+    a dynamic texture atlas), first write the data into a 'staging buffer'
+    with a `sg_write_buffer_transient()` call, and then copy the data
+    into the destination resource via `sg_copy_buffer_to_buffer()` or
+    `sg_copy_buffer_to_image()`.
+
+    Create the staging buffer with the usage flags `.staging_buffer`, `.write_transient`
+    and `.copy_src`, this is the same no matter if the destination is a buffer
+    or image:
+
+        ```c
+        sg_buffer staging_buf = sg_make_buffer(&(sg_buffer_desc){
+            .usage = {
+                .staging_buffer = true,
+                .write_transient = true,
+                .copy_src = true,
+            },
+            .size = ...,
+        });
+        ```
+    The destination resource must be created with the additional usage flag
+    `.copy_dst`, e.g. for a destination buffer used as vertex buffer:
+
+        ```c
+        sg_buffer dst_buf = sg_make_buffer(&(sg_buffer_desc){
+            .usage = {
+                .vertex_buffer = true,
+                .copy_dst = true,
+            },
+            .size = ...,
+        });
+        ```
+
+    ...now first write the data into the staging buffer via a regular
+    sg_write_buffer_transient() call:
+
+        ```c
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data = { .ptr = ..., .size = ... },
+            .dst.buffer = staging_buf,
+        });
+        ```
+
+    You can do multiple sg_write_buffer_transient() calls to the same
+    buffer in a frame, but *only* until the first `sg_copy_*` call
+    in the same frame using this buffer as source.
+
+    Next, *outside* a pass, call sg_copy_buffer_to_buffer to copy the
+    data from the transient staging buffer into the 'persistent' destination
+    buffer:
+
+        ```c
+        sg_copy_buffer_to_buffer(&(sg_copy_buffer_to_buffer_desc){
+            .src = {
+                .buffer = staging_buf,
+                .offset = ...,
+            },
+            .dst = {
+                .buffer = dst_buf,
+                .offset = ...,
+            },
+            .size = ...,
+        });
+        ```
+
+    For images the process is similar: the destination image must be created
+    with `usage.copy_dst`:
+
+        ```c
+        sg_image dst_img = sg_make_image(&(sg_image_desc){
+            .usage = {
+                .copy_dst = true,
+            },
+            .width = ...,
+            .height = ...,
+            .pixel_format = ...,
+        });
+        ```
+
+    ...then copy a pixel region from the source buffer into the destination
+    image (note that you probably want to provide explicit bytes_per_row and
+    bytes_per_slice values for the source data instead of relying on sokol-gfx
+    filling in the defaults because the default values assume that the entire
+    mip level is copied):
+
+        ```c
+        sg_copy_buffer_to_image(&(sg_copy_buffer_to_image_desc){
+            // source buffer and image data layout
+            .src = {
+                .buffer = staging_buf,
+                .offset = offset_in_bytes,
+                .bytes_per_row = ...,
+                .bytes_per_slice = ...,
+            },
+            // destination image, miplevel and location
+            .dst = {
+                .image = dst_img,
+                .mip_level = ...,
+                .x = ...,
+                .y = ...,
+                .slice = ...,
+            },
+            // size of region to copy in pixels
+            .size = {
+                .width = ...,
+                .height = ...,
+                .num_slices = ...,
+            },
+        });
+        ```
+
+    Alternatively uploading data persistently into images can also
+    be performed via a combination of `sg_write_image_transient()` followed
+    by a `sg_copy_image_to_image()` call. Uploading through a staging
+    buffer is recommended though because it is more flexible and may
+    be more efficient on some backend 3D APIs.
+
+
     ON STORAGE BUFFERS
     ==================
-    The two main purpose of storage buffers are:
+    The two main purposes of storage buffers are:
 
-        - to be populated by compute shaders with dynamically generated data
+        - to be populated by compute or fragment shaders with dynamically
+          generated data
         - for providing random-access data to all shader stages
 
-    Storage buffers can be used to pass large amounts of random access structured
+    Storage buffers can be used to pass large amounts of random-access structured
     data from the CPU side to the shaders. They are similar to data textures, but are
     more convenient to use both on the CPU and shader side since they can be accessed
-    in shaders as as a 1-dimensional array of struct items.
+    in shaders as a 1-dimensional array of struct items.
 
     Storage buffers are *NOT* supported on the following platform/backend combos:
 
@@ -1327,23 +1755,24 @@ package sokol_gfx
 
     To use storage buffers, the following steps are required:
 
-        - write a shader which uses storage buffers (vertex- and fragment-shaders
-          can only read from storage buffers, while compute-shaders can both read
-          and write storage buffers)
+        - write a shader which uses storage buffers (vertex-shaders can only
+          read from storage buffers, while compute- and fragment-shaders can both
+          read and write storage buffers)
         - create one or more storage buffers via sg_make_buffer() with the
-          `.usage.storage_buffer = true`
+          `.usage.storage_buffer = true`, and matching storage buffer views
+          via `sg_make_view()` (a storage buffer view can define an offset
+          into a storage buffer)
         - when creating a shader via sg_make_shader(), populate the sg_shader_desc
           struct with binding info (when using sokol-shdc, this step will be taken care
           of automatically)
             - which storage buffer bind slots on the vertex-, fragment- or compute-stage
               are occupied
             - whether the storage buffer on that bind slot is readonly (readonly
-              bindings are required for vertex- and fragment-shaders, and in compute
+              bindings are required for vertex-shaders, and in fragment- and compute-
               shaders the readonly flag is used to control hazard tracking in some
               3D backends)
-
         - when calling sg_apply_bindings(), apply the matching bind slots with the previously
-          created storage buffers
+          created storage buffer views
         - ...and that's it.
 
     For more details, see the following backend-agnostic sokol samples:
@@ -1366,6 +1795,9 @@ package sokol_gfx
     - the Compute Boids sample ported to sokol-gfx:
         - C code: https://github.com/floooh/sokol-samples/blob/master/sapp/computeboids-sapp.c
         - shader: https://github.com/floooh/sokol-samples/blob/master/sapp/computeboids-sapp.glsl
+    - writing to a storage buffer from a fragment shader:
+        - C code: https://github.com/floooh/sokol-samples/blob/master/sapp/histogram-sapp.c
+        - shader: https://github.com/floooh/sokol-samples/blob/master/sapp/histogram-sapp.glsl
 
     ...also see the following backend-specific vertex pulling samples (those also don't use sokol-shdc):
 
@@ -1410,9 +1842,9 @@ package sokol_gfx
         @end
         ```
 
-    In a compute shader you can read and write the same item in the same
+    In a compute (or fragment) shader you can read and write the same item in the same
     storage buffer (but you'll have to be careful for random access since
-    many threads of the same compute function run in parallel):
+    many threads of the same shader function run in parallel):
 
         @cs
         struct sb_item {
@@ -1431,6 +1863,17 @@ package sokol_gfx
         }
         @end
 
+    When writing to storage buffers in fragment shaders, the following additional
+    restrictions apply:
+
+    A storage buffer that's written to in a fragment shader cannot be used
+    in another role in the same render pass, e.g. as vertex-, index- or indirect-buffer,
+    or bound as a readonly storage buffer. This means that writing to a storage
+    buffer in one draw call, and then reading the results back in another draw
+    call must happen in separate render passes (in compute passes this restriction
+    does not apply, you can mix read/write and readonly access to the same resource
+    in compute passes, but not in render passes).
+
     Backend-specific storage-buffer caveats (not relevant when using sokol-shdc):
 
         D3D11:
@@ -1441,9 +1884,14 @@ package sokol_gfx
             - ...or RWByteAddressBuffer for read/write access:
               (https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-rwbyteaddressbuffer)
             - readonly-storage buffers and textures are both bound as 'shader-resource-view' and
-              share the same bind slots (declared as `register(tN)` in HLSL), where N must be in the range 0..23)
-            - read/write storage buffers and storage images are bound as 'unordered-access-view'
-              (declared as `register(uN)` in HLSL where N is in the range 0..11)
+              share the same bind slots (declared as `register(tN)` in HLSL, where N must be in the range 0..31)
+            - read/write storage buffers and storage images in compute shaders are bound as 'unordered-access-view'
+              (declared as `register(uN)` in HLSL where N is in the range 0..31 on Feature Level 11.1
+              devices and 0..7 on Feature Level 11.0 devices)
+            - read/write storage buffers in fragment shaders are also bound as 'unordered-access-view'
+              (declared as `register(uN)` in HLSL where N must not collide with color attachment
+              'bind slots', e.g. when the fragment shader uses 4 color attachments, the UAV bind slots
+              must start at 4: `register(u4..u31)`)
 
         Metal:
             - in Metal there is no internal difference between vertex-, uniform- and
@@ -1468,7 +1916,7 @@ package sokol_gfx
             - in WGSL, textures, samplers and storage buffers all use a shared
               bindspace across all shader stages on bindgroup 1:
 
-              `@group(1) @binding(0..127)
+              `@group(1) @binding(0..127)`
 
     ON STORAGE IMAGES:
     ==================
@@ -1477,7 +1925,6 @@ package sokol_gfx
 
         sg_image storage_image = sg_make_image(&(sg_image_desc){
             .usage.storage_image = true,
-            },
             .width = ...,
             .height = ...,
             .pixel_format = ...,
@@ -1512,6 +1959,127 @@ package sokol_gfx
 
         - C code: https://github.com/floooh/sokol-samples/blob/master/sapp/imageblur-sapp.c
         - shader: https://github.com/floooh/sokol-samples/blob/master/sapp/imageblur-sapp.glsl
+
+
+    ON INDIRECT DRAW AND DISPATCH
+    =============================
+    On backends with compute support, indirect draw and dispatch allows a GPU
+    buffer to provide the arguments for a single draw- or dispatch-call.
+
+    Usually a compute shader writes the draw/dispatch args. This lets the GPU
+    decide how much work to do without a round trip to the CPU. For instance,
+    a compute shader can cull objects and write the number of visible objects
+    into the instance count of a draw call.
+
+    First, create a buffer with `usage.indirect_buffer`. If a compute shader
+    writes the arguments, also set `usage.storage_buffer`. The size of the
+    buffer must be a multiple of 4 and large enough for all argument sets.
+
+    Sokol-gfx provides 'reference structs' for the different argument sets:
+
+        - sg_draw_indirect_args: for non-indexed draws
+        - sg_draw_indirect_indexed_args: for indexed draws
+        - sg_dispatch_indirect_args: for compute dispatches
+
+    For instance to create an indirect buffer which will be populated
+    by a compute shader and which holds a single argument set for
+    an indexed draw-call:
+
+        sg_buffer buf = sg_make_buffer(&(sg_buffer_desc){
+            .usage = {
+                .indirect_buffer = true,
+                .storage_buffer = true,
+            },
+            .size = sizeof(sg_draw_indirect_indexed_args),
+        });
+
+    In the shader, declare a matching struct, e.g. for the
+    `sg_draw_indirect_indexed_args` used above:
+
+        struct draw_args {
+            uint num_elements;
+            uint num_instances;
+            uint base_element;
+            int base_vertex;
+            uint base_instance;
+        };
+        layout(binding=0) buffer cs_args { draw_args args[]; };
+
+    After populating the draw args in a compute pass, call sg_draw_indirect()
+    in a render pass instead of sg_draw():
+
+        sg_begin_pass(...);
+        sg_apply_pipeline(pip);
+        sg_apply_bindings(...);
+        sg_apply_uniforms(...);
+        sg_draw_indirect(buf, offset);
+        sg_end_pass();
+
+    NOTE: the pipeline object's `sg_pipeline_desc.index_type` decides
+    whether indexed- or non-indexed draw argument layout is expected.
+
+    ...or to issue a dispatch, call sg_dispatch_indirect():
+
+        sg_begin_pass(&(sg_pass){ .compute = true });
+        sg_apply_pipeline(pip);
+        sg_apply_bindings(...);
+        sg_dispatch_indirect(buf, offset);
+        sg_end_pass();
+
+    The offset is a byte offset into the indirect-buffer to the start of the
+    draw- or dispatch-arguments and must be a multiple of 4.
+
+    One sg_draw_indirect() or sg_dispatch_indirect() call reads exactly one
+    set of arguments (i.e. sokol-gfx does not support 'multi-draw-indirect').
+
+    Zero counts in the argument sets are allowed and will cause the GPU
+    to skip the draw- or dispatch-call.
+
+    The following restrictions are checked by the validation layer:
+
+        - sg_draw_indirect() can only be called in a render pass,
+          and sg_dispatch_indirect() only in a compute pass
+        - the buffer must have `.usage.indirect_buffer`
+        - writing an indirect buffer via a fragment shader cannot
+          happen in the same render pass the same indirect buffer is
+          used in a sg_draw_indirect() call
+        - in a compute pass, an indirect buffer cannot be used in
+          an sg_dispatch_indirect() call while it is also bound as
+          a read/write storage buffer (a read-only storage buffer binding
+          is fine)
+        - a write-transient indirect buffer must have been populated
+          in the same frame and before it is used in an sg_draw_indirect()
+          or sg_dispatch_indirect() call
+
+    The following draw/dispatch-arguments restrictions can *NOT* be
+    checked by the sokol-gfx validation layer and may result in
+    undefined GPU behaviour:
+
+        - the index and vertex ranges must be inside the bound
+          vertex- and index-buffers
+        - the dispatch workgroup counts must be less than 65536
+
+    Portability caveats:
+
+        - a base_instance value other than 0 needs
+          `sg_features.draw_indirect_base_instance`. This is always false
+          on GLES3, false on GL < 4.3, optional on WebGPU and Vulkan and
+          always true on D3D11 and Metal.
+        - an indexed sg_draw_indirect() with sg_bindings.index_buffer_offset != 0
+          needs `sg_features.draw_indirect_index_buffer_offset`. This is
+          always false on GL/GLES and true on all other backends. As a
+          workaround, use the base_element indirect draw arg to select
+          the start index.
+        - in shader code, the instance-id (e.g. gl_InstanceIndex) differs
+          between backends on whether base_instance is included or not:
+          on Metal, WebGPU and Vulkan the base_instance is included,
+          on GL and D3D11 the shader instance-id is always zero-based
+
+    For an example, see the draw-indirect-sapp sample:
+
+        - C code: https://github.com/floooh/sokol-samples/blob/master/sapp/draw-indirect-sapp.c
+        - shader: https://github.com/floooh/sokol-samples/blob/master/sapp/draw-indirect-sapp.glsl
+
 
     TRACE HOOKS:
     ============
@@ -1696,7 +2264,7 @@ package sokol_gfx
 
                 sg_buffer buf = sg_make_buffer(...)
                 if (sg_query_buffer_state(buf) == SG_RESOURCESTATE_VALID) {
-                    // creating the resource has failed
+                    // creating the resource has succeeded
                 }
 
     When calling the 'make functions', the created resource goes through a number
@@ -1952,253 +2520,280 @@ USE_GL :: #config(SOKOL_USE_GL, false)
 USE_DLL :: #config(SOKOL_DLL, false)
 
 when ODIN_OS == .Windows {
-	when USE_DLL {
-		when USE_GL {
-			when DEBUG {foreign import sokol_gfx_clib "../sokol_dll_windows_x64_gl_debug.lib"} else {foreign import sokol_gfx_clib "../sokol_dll_windows_x64_gl_release.lib"}
-		} else {
-			when DEBUG {foreign import sokol_gfx_clib "../sokol_dll_windows_x64_d3d11_debug.lib"} else {foreign import sokol_gfx_clib "../sokol_dll_windows_x64_d3d11_release.lib"}
-		}
-	} else {
-		when USE_GL {
-			when DEBUG {foreign import sokol_gfx_clib "sokol_gfx_windows_x64_gl_debug.lib"} else {foreign import sokol_gfx_clib "sokol_gfx_windows_x64_gl_release.lib"}
-		} else {
-			when DEBUG {foreign import sokol_gfx_clib "sokol_gfx_windows_x64_d3d11_debug.lib"} else {foreign import sokol_gfx_clib "sokol_gfx_windows_x64_d3d11_release.lib"}
-		}
-	}
-} else when ODIN_OS == .Darwin {
-	when USE_DLL {
-		when USE_GL && ODIN_ARCH ==
-			.arm64 && DEBUG {foreign import sokol_gfx_clib "../dylib/sokol_dylib_macos_arm64_gl_debug.dylib"} else when USE_GL && ODIN_ARCH == .arm64 && !DEBUG {foreign import sokol_gfx_clib "../dylib/sokol_dylib_macos_arm64_gl_release.dylib"} else when USE_GL && ODIN_ARCH == .amd64 && DEBUG {foreign import sokol_gfx_clib "../dylib/sokol_dylib_macos_x64_gl_debug.dylib"} else when USE_GL && ODIN_ARCH == .amd64 && !DEBUG {foreign import sokol_gfx_clib "../dylib/sokol_dylib_macos_x64_gl_release.dylib"} else when !USE_GL && ODIN_ARCH == .arm64 && DEBUG {foreign import sokol_gfx_clib "../dylib/sokol_dylib_macos_arm64_metal_debug.dylib"} else when !USE_GL && ODIN_ARCH == .arm64 && !DEBUG {foreign import sokol_gfx_clib "../dylib/sokol_dylib_macos_arm64_metal_release.dylib"} else when !USE_GL && ODIN_ARCH == .amd64 && DEBUG {foreign import sokol_gfx_clib "../dylib/sokol_dylib_macos_x64_metal_debug.dylib"} else when !USE_GL && ODIN_ARCH == .amd64 && !DEBUG {foreign import sokol_gfx_clib "../dylib/sokol_dylib_macos_x64_metal_release.dylib"}
-	} else {
-		when USE_GL {
-			when ODIN_ARCH == .arm64 {
-				when DEBUG {foreign import sokol_gfx_clib {"sokol_gfx_macos_arm64_gl_debug.a", "system:Cocoa.framework", "system:QuartzCore.framework", "system:OpenGL.framework"}} else {foreign import sokol_gfx_clib {"sokol_gfx_macos_arm64_gl_release.a", "system:Cocoa.framework", "system:QuartzCore.framework", "system:OpenGL.framework"}}
-			} else {
-				when DEBUG {foreign import sokol_gfx_clib {"sokol_gfx_macos_x64_gl_debug.a", "system:Cocoa.framework", "system:QuartzCore.framework", "system:OpenGL.framework"}} else {foreign import sokol_gfx_clib {"sokol_gfx_macos_x64_gl_release.a", "system:Cocoa.framework", "system:QuartzCore.framework", "system:OpenGL.framework"}}
-			}
-		} else {
-			when ODIN_ARCH == .arm64 {
-				when DEBUG {foreign import sokol_gfx_clib {"sokol_gfx_macos_arm64_metal_debug.a", "system:Cocoa.framework", "system:QuartzCore.framework", "system:Metal.framework", "system:MetalKit.framework"}} else {foreign import sokol_gfx_clib {"sokol_gfx_macos_arm64_metal_release.a", "system:Cocoa.framework", "system:QuartzCore.framework", "system:Metal.framework", "system:MetalKit.framework"}}
-			} else {
-				when DEBUG {foreign import sokol_gfx_clib {"sokol_gfx_macos_x64_metal_debug.a", "system:Cocoa.framework", "system:QuartzCore.framework", "system:Metal.framework", "system:MetalKit.framework"}} else {foreign import sokol_gfx_clib {"sokol_gfx_macos_x64_metal_release.a", "system:Cocoa.framework", "system:QuartzCore.framework", "system:Metal.framework", "system:MetalKit.framework"}}
-			}
-		}
-	}
-} else when ODIN_OS == .Linux {
-    when ODIN_ARCH == .arm64 {
-    	when USE_DLL {
-    		when DEBUG {foreign import sokol_gfx_clib {"sokol_gfx_linux_arm64_gl_debug.so", "system:GL", "system:dl", "system:pthread"}} else {foreign import sokol_gfx_clib {"sokol_gfx_linux_arm64_gl_release.so", "system:GL", "system:dl", "system:pthread"}}
-    	} else {
-    		when DEBUG {foreign import sokol_gfx_clib {"sokol_gfx_linux_arm64_gl_debug.a", "system:GL", "system:dl", "system:pthread"}} else {foreign import sokol_gfx_clib {"sokol_gfx_linux_arm64_gl_release.a", "system:GL", "system:dl", "system:pthread"}}
-    	}
+    when USE_DLL {
+        when USE_GL {
+            when DEBUG { foreign import sokol_gfx_clib { "../sokol_dll_windows_x64_gl_debug.lib" } }
+            else       { foreign import sokol_gfx_clib { "../sokol_dll_windows_x64_gl_release.lib" } }
+        } else {
+            when DEBUG { foreign import sokol_gfx_clib { "../sokol_dll_windows_x64_d3d11_debug.lib" } }
+            else       { foreign import sokol_gfx_clib { "../sokol_dll_windows_x64_d3d11_release.lib" } }
+        }
     } else {
-    	when USE_DLL {
-    		when DEBUG {foreign import sokol_gfx_clib {"sokol_gfx_linux_x64_gl_debug.so", "system:GL", "system:dl", "system:pthread"}} else {foreign import sokol_gfx_clib {"sokol_gfx_linux_x64_gl_release.so", "system:GL", "system:dl", "system:pthread"}}
-    	} else {
-    		when DEBUG {foreign import sokol_gfx_clib {"sokol_gfx_linux_x64_gl_debug.a", "system:GL", "system:dl", "system:pthread"}} else {foreign import sokol_gfx_clib {"sokol_gfx_linux_x64_gl_release.a", "system:GL", "system:dl", "system:pthread"}}
-    	}
+        when USE_GL {
+            when DEBUG { foreign import sokol_gfx_clib { "sokol_gfx_windows_x64_gl_debug.lib" } }
+            else       { foreign import sokol_gfx_clib { "sokol_gfx_windows_x64_gl_release.lib" } }
+        } else {
+            when DEBUG { foreign import sokol_gfx_clib { "sokol_gfx_windows_x64_d3d11_debug.lib" } }
+            else       { foreign import sokol_gfx_clib { "sokol_gfx_windows_x64_d3d11_release.lib" } }
+        }
     }
+} else when ODIN_OS == .Darwin {
+    when USE_DLL {
+             when  USE_GL && ODIN_ARCH == .arm64 &&  DEBUG { foreign import sokol_gfx_clib { "../dylib/sokol_dylib_macos_arm64_gl_debug.dylib" } }
+        else when  USE_GL && ODIN_ARCH == .arm64 && !DEBUG { foreign import sokol_gfx_clib { "../dylib/sokol_dylib_macos_arm64_gl_release.dylib" } }
+        else when  USE_GL && ODIN_ARCH == .amd64 &&  DEBUG { foreign import sokol_gfx_clib { "../dylib/sokol_dylib_macos_x64_gl_debug.dylib" } }
+        else when  USE_GL && ODIN_ARCH == .amd64 && !DEBUG { foreign import sokol_gfx_clib { "../dylib/sokol_dylib_macos_x64_gl_release.dylib" } }
+        else when !USE_GL && ODIN_ARCH == .arm64 &&  DEBUG { foreign import sokol_gfx_clib { "../dylib/sokol_dylib_macos_arm64_metal_debug.dylib" } }
+        else when !USE_GL && ODIN_ARCH == .arm64 && !DEBUG { foreign import sokol_gfx_clib { "../dylib/sokol_dylib_macos_arm64_metal_release.dylib" } }
+        else when !USE_GL && ODIN_ARCH == .amd64 &&  DEBUG { foreign import sokol_gfx_clib { "../dylib/sokol_dylib_macos_x64_metal_debug.dylib" } }
+        else when !USE_GL && ODIN_ARCH == .amd64 && !DEBUG { foreign import sokol_gfx_clib { "../dylib/sokol_dylib_macos_x64_metal_release.dylib" } }
+    } else {
+        when USE_GL {
+            when ODIN_ARCH == .arm64 {
+                when DEBUG { foreign import sokol_gfx_clib { "sokol_gfx_macos_arm64_gl_debug.a", "system:Cocoa.framework","system:QuartzCore.framework","system:OpenGL.framework" } }
+                else       { foreign import sokol_gfx_clib { "sokol_gfx_macos_arm64_gl_release.a", "system:Cocoa.framework","system:QuartzCore.framework","system:OpenGL.framework" } }
+            } else {
+                when DEBUG { foreign import sokol_gfx_clib { "sokol_gfx_macos_x64_gl_debug.a", "system:Cocoa.framework","system:QuartzCore.framework","system:OpenGL.framework" } }
+                else       { foreign import sokol_gfx_clib { "sokol_gfx_macos_x64_gl_release.a", "system:Cocoa.framework","system:QuartzCore.framework","system:OpenGL.framework" } }
+            }
+        } else {
+            when ODIN_ARCH == .arm64 {
+                when DEBUG { foreign import sokol_gfx_clib { "sokol_gfx_macos_arm64_metal_debug.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework" } }
+                else       { foreign import sokol_gfx_clib { "sokol_gfx_macos_arm64_metal_release.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework" } }
+            } else {
+                when DEBUG { foreign import sokol_gfx_clib { "sokol_gfx_macos_x64_metal_debug.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework" } }
+                else       { foreign import sokol_gfx_clib { "sokol_gfx_macos_x64_metal_release.a", "system:Cocoa.framework","system:QuartzCore.framework","system:Metal.framework" } }
+            }
+        }
+    }
+} else when ODIN_OS == .Linux {
+	when ODIN_ARCH == .arm64 {
+		when USE_DLL {
+			when DEBUG { foreign import sokol_gfx_clib { "sokol_gfx_linux_arm64_gl_debug.so", "system:GL", "system:dl", "system:pthread" } }
+			else       { foreign import sokol_gfx_clib { "sokol_gfx_linux_arm64_gl_release.so", "system:GL", "system:dl", "system:pthread" } }
+		} else {
+			when DEBUG { foreign import sokol_gfx_clib { "sokol_gfx_linux_arm64_gl_debug.a", "system:GL", "system:dl", "system:pthread" } }
+			else       { foreign import sokol_gfx_clib { "sokol_gfx_linux_arm64_gl_release.a", "system:GL", "system:dl", "system:pthread" } }
+		}
+	} else {
+	    when USE_DLL {
+	        when DEBUG { foreign import sokol_gfx_clib { "sokol_gfx_linux_x64_gl_debug.so", "system:GL", "system:dl", "system:pthread" } }
+	        else       { foreign import sokol_gfx_clib { "sokol_gfx_linux_x64_gl_release.so", "system:GL", "system:dl", "system:pthread" } }
+	    } else {
+	        when DEBUG { foreign import sokol_gfx_clib { "sokol_gfx_linux_x64_gl_debug.a", "system:GL", "system:dl", "system:pthread" } }
+	        else       { foreign import sokol_gfx_clib { "sokol_gfx_linux_x64_gl_release.a", "system:GL", "system:dl", "system:pthread" } }
+	    }
+	}
 } else when ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32 {
-	// RuiShin: pure-WASM (js_wasm32, no Emscripten). Built by sokol/build_clibs_wasm.sh with
-	// clang + vendor:libc-shim; the GL calls stay undefined and are provided on the Odin side.
-	when DEBUG {foreign import sokol_gfx_clib "sokol_gfx_wasm_gl_debug.o"} else {foreign import sokol_gfx_clib "sokol_gfx_wasm_gl_release.o"}
+    // Feed sokol_gfx_wasm_gl_debug.a or sokol_gfx_wasm_gl_release.a into emscripten compiler.
+    foreign import sokol_gfx_clib { "env.o" }
 } else {
-	#panic("This OS is currently not supported")
+    #panic("This OS is currently not supported")
 }
 
-@(default_calling_convention = "c", link_prefix = "sg_")
+@(default_calling_convention="c", link_prefix="sg_")
 foreign sokol_gfx_clib {
-	// setup and misc functions
-	setup :: proc(#by_ptr desc: Desc) ---
-	shutdown :: proc() ---
-	isvalid :: proc() -> bool ---
-	reset_state_cache :: proc() ---
-	push_debug_group :: proc(name: cstring) ---
-	pop_debug_group :: proc() ---
-	add_commit_listener :: proc(listener: Commit_Listener) -> bool ---
-	remove_commit_listener :: proc(listener: Commit_Listener) -> bool ---
-	// resource creation, destruction and updating
-	make_buffer :: proc(#by_ptr desc: Buffer_Desc) -> Buffer ---
-	make_image :: proc(#by_ptr desc: Image_Desc) -> Image ---
-	make_sampler :: proc(#by_ptr desc: Sampler_Desc) -> Sampler ---
-	make_shader :: proc(#by_ptr desc: Shader_Desc) -> Shader ---
-	make_pipeline :: proc(#by_ptr desc: Pipeline_Desc) -> Pipeline ---
-	make_view :: proc(#by_ptr desc: View_Desc) -> View ---
-	destroy_buffer :: proc(buf: Buffer) ---
-	destroy_image :: proc(img: Image) ---
-	destroy_sampler :: proc(smp: Sampler) ---
-	destroy_shader :: proc(shd: Shader) ---
-	destroy_pipeline :: proc(pip: Pipeline) ---
-	destroy_view :: proc(view: View) ---
-	update_buffer :: proc(buf: Buffer, #by_ptr data: Range) ---
-	update_image :: proc(img: Image, #by_ptr data: Image_Data) ---
-	append_buffer :: proc(buf: Buffer, #by_ptr data: Range) -> c.int ---
-	query_buffer_overflow :: proc(buf: Buffer) -> bool ---
-	query_buffer_will_overflow :: proc(buf: Buffer, size: c.size_t) -> bool ---
-	// render and compute functions
-	begin_pass :: proc(#by_ptr pass: Pass) ---
-	apply_viewport :: proc(#any_int x: c.int, #any_int y: c.int, #any_int width: c.int, #any_int height: c.int, origin_top_left: bool) ---
-	apply_viewportf :: proc(x: f32, y: f32, width: f32, height: f32, origin_top_left: bool) ---
-	apply_scissor_rect :: proc(#any_int x: c.int, #any_int y: c.int, #any_int width: c.int, #any_int height: c.int, origin_top_left: bool) ---
-	apply_scissor_rectf :: proc(x: f32, y: f32, width: f32, height: f32, origin_top_left: bool) ---
-	apply_pipeline :: proc(pip: Pipeline) ---
-	apply_bindings :: proc(#by_ptr bindings: Bindings) ---
-	apply_uniforms :: proc(#any_int ub_slot: c.int, #by_ptr data: Range) ---
-	draw :: proc(#any_int base_element: c.int, #any_int num_elements: c.int, #any_int num_instances: c.int) ---
-	draw_ex :: proc(#any_int base_element: c.int, #any_int num_elements: c.int, #any_int num_instances: c.int, #any_int base_vertex: c.int, #any_int base_instance: c.int) ---
-	dispatch :: proc(#any_int num_groups_x: c.int, #any_int num_groups_y: c.int, #any_int num_groups_z: c.int) ---
-	end_pass :: proc() ---
-	commit :: proc() ---
-	// getting information
-	query_desc :: proc() -> Desc ---
-	query_backend :: proc() -> Backend ---
-	query_features :: proc() -> Features ---
-	query_limits :: proc() -> Limits ---
-	query_pixelformat :: proc(fmt: Pixel_Format) -> Pixelformat_Info ---
-	query_row_pitch :: proc(fmt: Pixel_Format, #any_int width: c.int, #any_int row_align_bytes: c.int) -> c.int ---
-	query_surface_pitch :: proc(fmt: Pixel_Format, #any_int width: c.int, #any_int height: c.int, #any_int row_align_bytes: c.int) -> c.int ---
-	// get current state of a resource (INITIAL, ALLOC, VALID, FAILED, INVALID)
-	query_buffer_state :: proc(buf: Buffer) -> Resource_State ---
-	query_image_state :: proc(img: Image) -> Resource_State ---
-	query_sampler_state :: proc(smp: Sampler) -> Resource_State ---
-	query_shader_state :: proc(shd: Shader) -> Resource_State ---
-	query_pipeline_state :: proc(pip: Pipeline) -> Resource_State ---
-	query_view_state :: proc(view: View) -> Resource_State ---
-	// get runtime information about a resource
-	query_buffer_info :: proc(buf: Buffer) -> Buffer_Info ---
-	query_image_info :: proc(img: Image) -> Image_Info ---
-	query_sampler_info :: proc(smp: Sampler) -> Sampler_Info ---
-	query_shader_info :: proc(shd: Shader) -> Shader_Info ---
-	query_pipeline_info :: proc(pip: Pipeline) -> Pipeline_Info ---
-	query_view_info :: proc(view: View) -> View_Info ---
-	// get desc structs matching a specific resource (NOTE that not all creation attributes may be provided)
-	query_buffer_desc :: proc(buf: Buffer) -> Buffer_Desc ---
-	query_image_desc :: proc(img: Image) -> Image_Desc ---
-	query_sampler_desc :: proc(smp: Sampler) -> Sampler_Desc ---
-	query_shader_desc :: proc(shd: Shader) -> Shader_Desc ---
-	query_pipeline_desc :: proc(pip: Pipeline) -> Pipeline_Desc ---
-	query_view_desc :: proc(view: View) -> View_Desc ---
-	// get resource creation desc struct with their default values replaced
-	query_buffer_defaults :: proc(#by_ptr desc: Buffer_Desc) -> Buffer_Desc ---
-	query_image_defaults :: proc(#by_ptr desc: Image_Desc) -> Image_Desc ---
-	query_sampler_defaults :: proc(#by_ptr desc: Sampler_Desc) -> Sampler_Desc ---
-	query_shader_defaults :: proc(#by_ptr desc: Shader_Desc) -> Shader_Desc ---
-	query_pipeline_defaults :: proc(#by_ptr desc: Pipeline_Desc) -> Pipeline_Desc ---
-	query_view_defaults :: proc(#by_ptr desc: View_Desc) -> View_Desc ---
-	// assorted query functions
-	query_buffer_size :: proc(buf: Buffer) -> c.size_t ---
-	query_buffer_usage :: proc(buf: Buffer) -> Buffer_Usage ---
-	query_image_type :: proc(img: Image) -> Image_Type ---
-	query_image_width :: proc(img: Image) -> c.int ---
-	query_image_height :: proc(img: Image) -> c.int ---
-	query_image_num_slices :: proc(img: Image) -> c.int ---
-	query_image_num_mipmaps :: proc(img: Image) -> c.int ---
-	query_image_pixelformat :: proc(img: Image) -> Pixel_Format ---
-	query_image_usage :: proc(img: Image) -> Image_Usage ---
-	query_image_sample_count :: proc(img: Image) -> c.int ---
-	query_view_type :: proc(view: View) -> View_Type ---
-	query_view_image :: proc(view: View) -> Image ---
-	query_view_buffer :: proc(view: View) -> Buffer ---
-	// separate resource allocation and initialization (for async setup)
-	alloc_buffer :: proc() -> Buffer ---
-	alloc_image :: proc() -> Image ---
-	alloc_sampler :: proc() -> Sampler ---
-	alloc_shader :: proc() -> Shader ---
-	alloc_pipeline :: proc() -> Pipeline ---
-	alloc_view :: proc() -> View ---
-	dealloc_buffer :: proc(buf: Buffer) ---
-	dealloc_image :: proc(img: Image) ---
-	dealloc_sampler :: proc(smp: Sampler) ---
-	dealloc_shader :: proc(shd: Shader) ---
-	dealloc_pipeline :: proc(pip: Pipeline) ---
-	dealloc_view :: proc(view: View) ---
-	init_buffer :: proc(buf: Buffer, #by_ptr desc: Buffer_Desc) ---
-	init_image :: proc(img: Image, #by_ptr desc: Image_Desc) ---
-	init_sampler :: proc(smg: Sampler, #by_ptr desc: Sampler_Desc) ---
-	init_shader :: proc(shd: Shader, #by_ptr desc: Shader_Desc) ---
-	init_pipeline :: proc(pip: Pipeline, #by_ptr desc: Pipeline_Desc) ---
-	init_view :: proc(view: View, #by_ptr desc: View_Desc) ---
-	uninit_buffer :: proc(buf: Buffer) ---
-	uninit_image :: proc(img: Image) ---
-	uninit_sampler :: proc(smp: Sampler) ---
-	uninit_shader :: proc(shd: Shader) ---
-	uninit_pipeline :: proc(pip: Pipeline) ---
-	uninit_view :: proc(view: View) ---
-	fail_buffer :: proc(buf: Buffer) ---
-	fail_image :: proc(img: Image) ---
-	fail_sampler :: proc(smp: Sampler) ---
-	fail_shader :: proc(shd: Shader) ---
-	fail_pipeline :: proc(pip: Pipeline) ---
-	fail_view :: proc(view: View) ---
-	// frame and total stats
-	enable_stats :: proc() ---
-	disable_stats :: proc() ---
-	stats_enabled :: proc() -> bool ---
-	query_stats :: proc() -> Stats ---
-	// D3D11: return ID3D11Device
-	d3d11_device :: proc() -> rawptr ---
-	// D3D11: return ID3D11DeviceContext
-	d3d11_device_context :: proc() -> rawptr ---
-	// D3D11: get internal buffer resource objects
-	d3d11_query_buffer_info :: proc(buf: Buffer) -> D3d11_Buffer_Info ---
-	// D3D11: get internal image resource objects
-	d3d11_query_image_info :: proc(img: Image) -> D3d11_Image_Info ---
-	// D3D11: get internal sampler resource objects
-	d3d11_query_sampler_info :: proc(smp: Sampler) -> D3d11_Sampler_Info ---
-	// D3D11: get internal shader resource objects
-	d3d11_query_shader_info :: proc(shd: Shader) -> D3d11_Shader_Info ---
-	// D3D11: get internal pipeline resource objects
-	d3d11_query_pipeline_info :: proc(pip: Pipeline) -> D3d11_Pipeline_Info ---
-	// D3D11: get internal view resource objects
-	d3d11_query_view_info :: proc(view: View) -> D3d11_View_Info ---
-	// Metal: return __bridge-casted MTLDevice
-	mtl_device :: proc() -> rawptr ---
-	// Metal: return __bridge-casted MTLRenderCommandEncoder when inside render pass (otherwise zero)
-	mtl_render_command_encoder :: proc() -> rawptr ---
-	// Metal: return __bridge-casted MTLComputeCommandEncoder when inside compute pass (otherwise zero)
-	mtl_compute_command_encoder :: proc() -> rawptr ---
-	// Metal: get internal __bridge-casted buffer resource objects
-	mtl_query_buffer_info :: proc(buf: Buffer) -> Mtl_Buffer_Info ---
-	// Metal: get internal __bridge-casted image resource objects
-	mtl_query_image_info :: proc(img: Image) -> Mtl_Image_Info ---
-	// Metal: get internal __bridge-casted sampler resource objects
-	mtl_query_sampler_info :: proc(smp: Sampler) -> Mtl_Sampler_Info ---
-	// Metal: get internal __bridge-casted shader resource objects
-	mtl_query_shader_info :: proc(shd: Shader) -> Mtl_Shader_Info ---
-	// Metal: get internal __bridge-casted pipeline resource objects
-	mtl_query_pipeline_info :: proc(pip: Pipeline) -> Mtl_Pipeline_Info ---
-	// WebGPU: return WGPUDevice object
-	wgpu_device :: proc() -> rawptr ---
-	// WebGPU: return WGPUQueue object
-	wgpu_queue :: proc() -> rawptr ---
-	// WebGPU: return this frame's WGPUCommandEncoder
-	wgpu_command_encoder :: proc() -> rawptr ---
-	// WebGPU: return WGPURenderPassEncoder of current pass (returns 0 when outside pass or in a compute pass)
-	wgpu_render_pass_encoder :: proc() -> rawptr ---
-	// WebGPU: return WGPUComputePassEncoder of current pass (returns 0 when outside pass or in a render pass)
-	wgpu_compute_pass_encoder :: proc() -> rawptr ---
-	// WebGPU: get internal buffer resource objects
-	wgpu_query_buffer_info :: proc(buf: Buffer) -> Wgpu_Buffer_Info ---
-	// WebGPU: get internal image resource objects
-	wgpu_query_image_info :: proc(img: Image) -> Wgpu_Image_Info ---
-	// WebGPU: get internal sampler resource objects
-	wgpu_query_sampler_info :: proc(smp: Sampler) -> Wgpu_Sampler_Info ---
-	// WebGPU: get internal shader resource objects
-	wgpu_query_shader_info :: proc(shd: Shader) -> Wgpu_Shader_Info ---
-	// WebGPU: get internal pipeline resource objects
-	wgpu_query_pipeline_info :: proc(pip: Pipeline) -> Wgpu_Pipeline_Info ---
-	// WebGPU: get internal view resource objects
-	wgpu_query_view_info :: proc(view: View) -> Wgpu_View_Info ---
-	// GL: get internal buffer resource objects
-	gl_query_buffer_info :: proc(buf: Buffer) -> Gl_Buffer_Info ---
-	// GL: get internal image resource objects
-	gl_query_image_info :: proc(img: Image) -> Gl_Image_Info ---
-	// GL: get internal sampler resource objects
-	gl_query_sampler_info :: proc(smp: Sampler) -> Gl_Sampler_Info ---
-	// GL: get internal shader resource objects
-	gl_query_shader_info :: proc(shd: Shader) -> Gl_Shader_Info ---
-	// GL: get internal view resource objects
-	gl_query_view_info :: proc(view: View) -> Gl_View_Info ---
+    // setup and misc functions
+    setup :: proc(#by_ptr desc: Desc)  ---
+    shutdown :: proc()  ---
+    isvalid :: proc() -> bool ---
+    reset_state_cache :: proc()  ---
+    push_debug_group :: proc(name: cstring)  ---
+    pop_debug_group :: proc()  ---
+    add_commit_listener :: proc(listener: Commit_Listener) -> bool ---
+    remove_commit_listener :: proc(listener: Commit_Listener) -> bool ---
+    // resource creation and destruction
+    make_buffer :: proc(#by_ptr desc: Buffer_Desc) -> Buffer ---
+    make_image :: proc(#by_ptr desc: Image_Desc) -> Image ---
+    make_sampler :: proc(#by_ptr desc: Sampler_Desc) -> Sampler ---
+    make_shader :: proc(#by_ptr desc: Shader_Desc) -> Shader ---
+    make_pipeline :: proc(#by_ptr desc: Pipeline_Desc) -> Pipeline ---
+    make_view :: proc(#by_ptr desc: View_Desc) -> View ---
+    destroy_buffer :: proc(buf: Buffer)  ---
+    destroy_image :: proc(img: Image)  ---
+    destroy_sampler :: proc(smp: Sampler)  ---
+    destroy_shader :: proc(shd: Shader)  ---
+    destroy_pipeline :: proc(pip: Pipeline)  ---
+    destroy_view :: proc(view: View)  ---
+    // render and compute functions
+    begin_pass :: proc(#by_ptr pass: Pass)  ---
+    apply_viewport :: proc(#any_int x: c.int, #any_int y: c.int, #any_int width: c.int, #any_int height: c.int, origin_top_left: bool)  ---
+    apply_viewportf :: proc(x: f32, y: f32, width: f32, height: f32, origin_top_left: bool)  ---
+    apply_scissor_rect :: proc(#any_int x: c.int, #any_int y: c.int, #any_int width: c.int, #any_int height: c.int, origin_top_left: bool)  ---
+    apply_scissor_rectf :: proc(x: f32, y: f32, width: f32, height: f32, origin_top_left: bool)  ---
+    apply_pipeline :: proc(pip: Pipeline)  ---
+    apply_bindings :: proc(#by_ptr bindings: Bindings)  ---
+    apply_uniforms :: proc(#any_int ub_slot: c.int, #by_ptr data: Range)  ---
+    draw :: proc(#any_int base_element: c.int, #any_int num_elements: c.int, #any_int num_instances: c.int)  ---
+    draw_ex :: proc(#any_int base_element: c.int, #any_int num_elements: c.int, #any_int num_instances: c.int, #any_int base_vertex: c.int, #any_int base_instance: c.int)  ---
+    draw_indirect :: proc(buf: Buffer, #any_int offset: c.int)  ---
+    dispatch :: proc(#any_int num_groups_x: c.int, #any_int num_groups_y: c.int, #any_int num_groups_z: c.int)  ---
+    dispatch_indirect :: proc(buf: Buffer, #any_int offset: c.int)  ---
+    end_pass :: proc()  ---
+    commit :: proc()  ---
+    // resource update functions (wip new resource update api)
+    write_buffer_transient :: proc(#by_ptr desc: Write_Buffer_Desc)  ---
+    write_image_transient :: proc(#by_ptr desc: Write_Image_Desc)  ---
+    write_buffer_unsealed :: proc(#by_ptr desc: Write_Buffer_Desc)  ---
+    write_image_unsealed :: proc(#by_ptr desc: Write_Image_Desc)  ---
+    seal_buffer :: proc(buf: Buffer)  ---
+    seal_image :: proc(img: Image)  ---
+    copy_buffer_to_buffer :: proc(#by_ptr desc: Copy_Buffer_To_Buffer_Desc)  ---
+    copy_buffer_to_image :: proc(#by_ptr desc: Copy_Buffer_To_Image_Desc)  ---
+    copy_image_to_image :: proc(#by_ptr desc: Copy_Image_To_Image_Desc)  ---
+    // getting information
+    query_desc :: proc() -> Desc ---
+    query_backend :: proc() -> Backend ---
+    query_features :: proc() -> Features ---
+    query_limits :: proc() -> Limits ---
+    query_pixelformat :: proc(fmt: Pixel_Format) -> Pixelformat_Info ---
+    query_row_pitch :: proc(fmt: Pixel_Format, #any_int width: c.int, #any_int row_align_bytes: c.int) -> c.int ---
+    query_surface_pitch :: proc(fmt: Pixel_Format, #any_int width: c.int, #any_int height: c.int, #any_int row_align_bytes: c.int) -> c.int ---
+    query_pass_state :: proc() -> Pass_State ---
+    // get current state of a resource (INITIAL, ALLOC, VALID, FAILED, INVALID)
+    query_buffer_state :: proc(buf: Buffer) -> Resource_State ---
+    query_image_state :: proc(img: Image) -> Resource_State ---
+    query_sampler_state :: proc(smp: Sampler) -> Resource_State ---
+    query_shader_state :: proc(shd: Shader) -> Resource_State ---
+    query_pipeline_state :: proc(pip: Pipeline) -> Resource_State ---
+    query_view_state :: proc(view: View) -> Resource_State ---
+    // get runtime information about a resource
+    query_buffer_info :: proc(buf: Buffer) -> Buffer_Info ---
+    query_image_info :: proc(img: Image) -> Image_Info ---
+    query_sampler_info :: proc(smp: Sampler) -> Sampler_Info ---
+    query_shader_info :: proc(shd: Shader) -> Shader_Info ---
+    query_pipeline_info :: proc(pip: Pipeline) -> Pipeline_Info ---
+    query_view_info :: proc(view: View) -> View_Info ---
+    // get desc structs matching a specific resource (NOTE that not all creation attributes may be provided)
+    query_buffer_desc :: proc(buf: Buffer) -> Buffer_Desc ---
+    query_image_desc :: proc(img: Image) -> Image_Desc ---
+    query_sampler_desc :: proc(smp: Sampler) -> Sampler_Desc ---
+    query_shader_desc :: proc(shd: Shader) -> Shader_Desc ---
+    query_pipeline_desc :: proc(pip: Pipeline) -> Pipeline_Desc ---
+    query_view_desc :: proc(view: View) -> View_Desc ---
+    // get resource creation desc struct with their default values replaced
+    query_buffer_defaults :: proc(#by_ptr desc: Buffer_Desc) -> Buffer_Desc ---
+    query_image_defaults :: proc(#by_ptr desc: Image_Desc) -> Image_Desc ---
+    query_sampler_defaults :: proc(#by_ptr desc: Sampler_Desc) -> Sampler_Desc ---
+    query_shader_defaults :: proc(#by_ptr desc: Shader_Desc) -> Shader_Desc ---
+    query_pipeline_defaults :: proc(#by_ptr desc: Pipeline_Desc) -> Pipeline_Desc ---
+    query_view_defaults :: proc(#by_ptr desc: View_Desc) -> View_Desc ---
+    // assorted query functions
+    query_buffer_size :: proc(buf: Buffer) -> c.size_t ---
+    query_buffer_usage :: proc(buf: Buffer) -> Buffer_Usage ---
+    query_image_type :: proc(img: Image) -> Image_Type ---
+    query_image_width :: proc(img: Image) -> c.int ---
+    query_image_height :: proc(img: Image) -> c.int ---
+    query_image_num_slices :: proc(img: Image) -> c.int ---
+    query_image_num_mipmaps :: proc(img: Image) -> c.int ---
+    query_image_pixelformat :: proc(img: Image) -> Pixel_Format ---
+    query_image_usage :: proc(img: Image) -> Image_Usage ---
+    query_image_sample_count :: proc(img: Image) -> c.int ---
+    query_view_type :: proc(view: View) -> View_Type ---
+    query_view_image :: proc(view: View) -> Image ---
+    query_view_buffer :: proc(view: View) -> Buffer ---
+    // separate resource allocation and initialization (for async setup)
+    alloc_buffer :: proc() -> Buffer ---
+    alloc_image :: proc() -> Image ---
+    alloc_sampler :: proc() -> Sampler ---
+    alloc_shader :: proc() -> Shader ---
+    alloc_pipeline :: proc() -> Pipeline ---
+    alloc_view :: proc() -> View ---
+    dealloc_buffer :: proc(buf: Buffer)  ---
+    dealloc_image :: proc(img: Image)  ---
+    dealloc_sampler :: proc(smp: Sampler)  ---
+    dealloc_shader :: proc(shd: Shader)  ---
+    dealloc_pipeline :: proc(pip: Pipeline)  ---
+    dealloc_view :: proc(view: View)  ---
+    init_buffer :: proc(buf: Buffer, #by_ptr desc: Buffer_Desc)  ---
+    init_image :: proc(img: Image, #by_ptr desc: Image_Desc)  ---
+    init_sampler :: proc(smg: Sampler, #by_ptr desc: Sampler_Desc)  ---
+    init_shader :: proc(shd: Shader, #by_ptr desc: Shader_Desc)  ---
+    init_pipeline :: proc(pip: Pipeline, #by_ptr desc: Pipeline_Desc)  ---
+    init_view :: proc(view: View, #by_ptr desc: View_Desc)  ---
+    uninit_buffer :: proc(buf: Buffer)  ---
+    uninit_image :: proc(img: Image)  ---
+    uninit_sampler :: proc(smp: Sampler)  ---
+    uninit_shader :: proc(shd: Shader)  ---
+    uninit_pipeline :: proc(pip: Pipeline)  ---
+    uninit_view :: proc(view: View)  ---
+    fail_buffer :: proc(buf: Buffer)  ---
+    fail_image :: proc(img: Image)  ---
+    fail_sampler :: proc(smp: Sampler)  ---
+    fail_shader :: proc(shd: Shader)  ---
+    fail_pipeline :: proc(pip: Pipeline)  ---
+    fail_view :: proc(view: View)  ---
+    // frame and total stats
+    enable_stats :: proc()  ---
+    disable_stats :: proc()  ---
+    stats_enabled :: proc() -> bool ---
+    query_stats :: proc() -> Stats ---
+    // D3D11: return ID3D11Device
+    d3d11_device :: proc() -> rawptr ---
+    // D3D11: return ID3D11DeviceContext
+    d3d11_device_context :: proc() -> rawptr ---
+    // D3D11: get internal buffer resource objects
+    d3d11_query_buffer_info :: proc(buf: Buffer) -> D3d11_Buffer_Info ---
+    // D3D11: get internal image resource objects
+    d3d11_query_image_info :: proc(img: Image) -> D3d11_Image_Info ---
+    // D3D11: get internal sampler resource objects
+    d3d11_query_sampler_info :: proc(smp: Sampler) -> D3d11_Sampler_Info ---
+    // D3D11: get internal shader resource objects
+    d3d11_query_shader_info :: proc(shd: Shader) -> D3d11_Shader_Info ---
+    // D3D11: get internal pipeline resource objects
+    d3d11_query_pipeline_info :: proc(pip: Pipeline) -> D3d11_Pipeline_Info ---
+    // D3D11: get internal view resource objects
+    d3d11_query_view_info :: proc(view: View) -> D3d11_View_Info ---
+    // Metal: return __bridge-casted MTLDevice
+    mtl_device :: proc() -> rawptr ---
+    // Metal: return __bridge-casted MTLRenderCommandEncoder when inside render pass (otherwise zero)
+    mtl_render_command_encoder :: proc() -> rawptr ---
+    // Metal: return __bridge-casted MTLComputeCommandEncoder when inside compute pass (otherwise zero)
+    mtl_compute_command_encoder :: proc() -> rawptr ---
+    // Metal: return __bridge-casted MTLCommandQueue
+    mtl_command_queue :: proc() -> rawptr ---
+    // Metal: get internal __bridge-casted buffer resource objects
+    mtl_query_buffer_info :: proc(buf: Buffer) -> Mtl_Buffer_Info ---
+    // Metal: get internal __bridge-casted image resource objects
+    mtl_query_image_info :: proc(img: Image) -> Mtl_Image_Info ---
+    // Metal: get internal __bridge-casted sampler resource objects
+    mtl_query_sampler_info :: proc(smp: Sampler) -> Mtl_Sampler_Info ---
+    // Metal: get internal __bridge-casted shader resource objects
+    mtl_query_shader_info :: proc(shd: Shader) -> Mtl_Shader_Info ---
+    // Metal: get internal __bridge-casted pipeline resource objects
+    mtl_query_pipeline_info :: proc(pip: Pipeline) -> Mtl_Pipeline_Info ---
+    // WebGPU: return WGPUDevice object
+    wgpu_device :: proc() -> rawptr ---
+    // WebGPU: return WGPUQueue object
+    wgpu_queue :: proc() -> rawptr ---
+    // WebGPU: return this frame's WGPUCommandEncoder
+    wgpu_command_encoder :: proc() -> rawptr ---
+    // WebGPU: return WGPURenderPassEncoder of current pass (returns 0 when outside pass or in a compute pass)
+    wgpu_render_pass_encoder :: proc() -> rawptr ---
+    // WebGPU: return WGPUComputePassEncoder of current pass (returns 0 when outside pass or in a render pass)
+    wgpu_compute_pass_encoder :: proc() -> rawptr ---
+    // WebGPU: get internal buffer resource objects
+    wgpu_query_buffer_info :: proc(buf: Buffer) -> Wgpu_Buffer_Info ---
+    // WebGPU: get internal image resource objects
+    wgpu_query_image_info :: proc(img: Image) -> Wgpu_Image_Info ---
+    // WebGPU: get internal sampler resource objects
+    wgpu_query_sampler_info :: proc(smp: Sampler) -> Wgpu_Sampler_Info ---
+    // WebGPU: get internal shader resource objects
+    wgpu_query_shader_info :: proc(shd: Shader) -> Wgpu_Shader_Info ---
+    // WebGPU: get internal pipeline resource objects
+    wgpu_query_pipeline_info :: proc(pip: Pipeline) -> Wgpu_Pipeline_Info ---
+    // WebGPU: get internal view resource objects
+    wgpu_query_view_info :: proc(view: View) -> Wgpu_View_Info ---
+    // GL: get internal buffer resource objects
+    gl_query_buffer_info :: proc(buf: Buffer) -> Gl_Buffer_Info ---
+    // GL: get internal image resource objects
+    gl_query_image_info :: proc(img: Image) -> Gl_Image_Info ---
+    // GL: get internal sampler resource objects
+    gl_query_sampler_info :: proc(smp: Sampler) -> Gl_Sampler_Info ---
+    // GL: get internal shader resource objects
+    gl_query_shader_info :: proc(shd: Shader) -> Gl_Shader_Info ---
+    // GL: get internal view resource objects
+    gl_query_view_info :: proc(view: View) -> Gl_View_Info ---
 }
 
 /*
@@ -2224,27 +2819,27 @@ foreign sokol_gfx_clib {
     trying to pass an incompatible resource id is a compile error.
 */
 Buffer :: struct {
-	id: u32,
+    id : u32,
 }
 
 Image :: struct {
-	id: u32,
+    id : u32,
 }
 
 Sampler :: struct {
-	id: u32,
+    id : u32,
 }
 
 Shader :: struct {
-	id: u32,
+    id : u32,
 }
 
 Pipeline :: struct {
-	id: u32,
+    id : u32,
 }
 
 View :: struct {
-	id: u32,
+    id : u32,
 }
 
 /*
@@ -2255,8 +2850,8 @@ View :: struct {
     SG_RANGE_REF macro as a solution which compiles both in C and C++.
 */
 Range :: struct {
-	ptr:  rawptr,
-	size: c.size_t,
+    ptr : rawptr,
+    size : c.size_t,
 }
 
 // various compile-time constants in the public API
@@ -2265,11 +2860,10 @@ NUM_INFLIGHT_FRAMES :: 2
 MAX_COLOR_ATTACHMENTS :: 8
 MAX_UNIFORMBLOCK_MEMBERS :: 16
 MAX_VERTEX_ATTRIBUTES :: 16
-MAX_MIPMAPS :: 16
 MAX_VERTEXBUFFER_BINDSLOTS :: 8
 MAX_UNIFORMBLOCK_BINDSLOTS :: 8
 MAX_VIEW_BINDSLOTS :: 32
-MAX_SAMPLER_BINDSLOTS :: 12
+MAX_SAMPLER_BINDSLOTS :: 14
 MAX_TEXTURE_SAMPLER_PAIRS :: 32
 MAX_PORTABLE_COLOR_ATTACHMENTS :: 4
 MAX_PORTABLE_TEXTURE_BINDINGS_PER_STAGE :: 16
@@ -2282,10 +2876,10 @@ MAX_PORTABLE_STORAGEIMAGE_BINDINGS_PER_STAGE :: 4
     An RGBA color value.
 */
 Color :: struct {
-	r: f32,
-	g: f32,
-	b: f32,
-	a: f32,
+    r : f32,
+    g : f32,
+    b : f32,
+    a : f32,
 }
 
 /*
@@ -2295,15 +2889,15 @@ Color :: struct {
     to get the currently active backend.
 */
 Backend :: enum i32 {
-	GLCORE,
-	GLES3,
-	D3D11,
-	METAL_IOS,
-	METAL_MACOS,
-	METAL_SIMULATOR,
-	WGPU,
-	VULKAN,
-	DUMMY,
+    GLCORE,
+    GLES3,
+    D3D11,
+    METAL_IOS,
+    METAL_MACOS,
+    METAL_SIMULATOR,
+    WGPU,
+    VULKAN,
+    DUMMY,
 }
 
 /*
@@ -2341,7 +2935,7 @@ Backend :: enum i32 {
 
     The default pixel format for texture images is SG_PIXELFORMAT_RGBA8.
 
-    The default pixel format for render target images is platform-dependent
+    The default pixel format for pass attachment images is platform-dependent
     and taken from the sg_environment struct passed into sg_setup(). Typically
     the default formats are:
 
@@ -2349,120 +2943,128 @@ Backend :: enum i32 {
         - for GL backends: SG_PIXELFORMAT_RGBA8
 */
 Pixel_Format :: enum i32 {
-	DEFAULT,
-	NONE,
-	R8,
-	R8SN,
-	R8UI,
-	R8SI,
-	R16,
-	R16SN,
-	R16UI,
-	R16SI,
-	R16F,
-	RG8,
-	RG8SN,
-	RG8UI,
-	RG8SI,
-	R32UI,
-	R32SI,
-	R32F,
-	RG16,
-	RG16SN,
-	RG16UI,
-	RG16SI,
-	RG16F,
-	RGBA8,
-	SRGB8A8,
-	RGBA8SN,
-	RGBA8UI,
-	RGBA8SI,
-	BGRA8,
-	RGB10A2,
-	RG11B10F,
-	RGB9E5,
-	RG32UI,
-	RG32SI,
-	RG32F,
-	RGBA16,
-	RGBA16SN,
-	RGBA16UI,
-	RGBA16SI,
-	RGBA16F,
-	RGBA32UI,
-	RGBA32SI,
-	RGBA32F,
-	DEPTH,
-	DEPTH_STENCIL,
-	BC1_RGBA,
-	BC2_RGBA,
-	BC3_RGBA,
-	BC3_SRGBA,
-	BC4_R,
-	BC4_RSN,
-	BC5_RG,
-	BC5_RGSN,
-	BC6H_RGBF,
-	BC6H_RGBUF,
-	BC7_RGBA,
-	BC7_SRGBA,
-	ETC2_RGB8,
-	ETC2_SRGB8,
-	ETC2_RGB8A1,
-	ETC2_RGBA8,
-	ETC2_SRGB8A8,
-	EAC_R11,
-	EAC_R11SN,
-	EAC_RG11,
-	EAC_RG11SN,
-	ASTC_4x4_RGBA,
-	ASTC_4x4_SRGBA,
+    DEFAULT,
+    NONE,
+    R8,
+    R8SN,
+    R8UI,
+    R8SI,
+    R16,
+    R16SN,
+    R16UI,
+    R16SI,
+    R16F,
+    RG8,
+    RG8SN,
+    RG8UI,
+    RG8SI,
+    R32UI,
+    R32SI,
+    R32F,
+    RG16,
+    RG16SN,
+    RG16UI,
+    RG16SI,
+    RG16F,
+    RGBA8,
+    SRGB8A8,
+    RGBA8SN,
+    RGBA8UI,
+    RGBA8SI,
+    BGRA8,
+    SBGR8A8,
+    RGB10A2,
+    RG11B10F,
+    RGB9E5,
+    RG32UI,
+    RG32SI,
+    RG32F,
+    RGBA16,
+    RGBA16SN,
+    RGBA16UI,
+    RGBA16SI,
+    RGBA16F,
+    RGBA32UI,
+    RGBA32SI,
+    RGBA32F,
+    DEPTH,
+    DEPTH_STENCIL,
+    BC1_RGBA,
+    BC2_RGBA,
+    BC3_RGBA,
+    BC3_SRGBA,
+    BC4_R,
+    BC4_RSN,
+    BC5_RG,
+    BC5_RGSN,
+    BC6H_RGBF,
+    BC6H_RGBUF,
+    BC7_RGBA,
+    BC7_SRGBA,
+    ETC2_RGB8,
+    ETC2_SRGB8,
+    ETC2_RGB8A1,
+    ETC2_RGBA8,
+    ETC2_SRGB8A8,
+    EAC_R11,
+    EAC_R11SN,
+    EAC_RG11,
+    EAC_RG11SN,
+    ASTC_4x4_RGBA,
+    ASTC_4x4_SRGBA,
 }
 
 // Runtime information about a pixel format, returned by sg_query_pixelformat().
 Pixelformat_Info :: struct {
-	sample:          bool,
-	filter:          bool,
-	render:          bool,
-	blend:           bool,
-	msaa:            bool,
-	depth:           bool,
-	compressed:      bool,
-	read:            bool,
-	write:           bool,
-	bytes_per_pixel: c.int,
+    sample : bool,
+    filter : bool,
+    render : bool,
+    blend : bool,
+    msaa : bool,
+    depth : bool,
+    compressed : bool,
+    read : bool,
+    write : bool,
+    bytes_per_pixel : c.int,
 }
 
 // Runtime information about available optional features, returned by sg_query_features()
 Features :: struct {
-	origin_top_left:             bool,
-	image_clamp_to_border:       bool,
-	mrt_independent_blend_state: bool,
-	mrt_independent_write_mask:  bool,
-	compute:                     bool,
-	msaa_texture_bindings:       bool,
-	separate_buffer_types:       bool,
-	draw_base_vertex:            bool,
-	draw_base_instance:          bool,
-	gl_texture_views:            bool,
+    origin_top_left : bool,
+    image_clamp_to_border : bool,
+    mrt_independent_blend_state : bool,
+    mrt_independent_write_mask : bool,
+    compute : bool,
+    msaa_texture_bindings : bool,
+    separate_buffer_types : bool,
+    draw_base_vertex : bool,
+    draw_base_instance : bool,
+    draw_indirect_base_instance : bool,
+    draw_indirect_index_buffer_offset : bool,
+    dual_source_blending : bool,
+    vertexformat_int10_n2 : bool,
+    copy_buffer_to_image_relaxed_buffer_type : bool,
+    copy_buffer_to_image_relaxed_bytes_per_row : bool,
+    copy_image_to_image_relaxed_pixel_format : bool,
+    gl_texture_views : bool,
 }
 
 // Runtime information about resource limits, returned by sg_query_limit()
 Limits :: struct {
-	max_image_size_2d:                      c.int,
-	max_image_size_cube:                    c.int,
-	max_image_size_3d:                      c.int,
-	max_image_size_array:                   c.int,
-	max_image_array_layers:                 c.int,
-	max_vertex_attrs:                       c.int,
-	max_color_attachments:                  c.int,
-	max_texture_bindings_per_stage:         c.int,
-	max_storage_buffer_bindings_per_stage:  c.int,
-	max_storage_image_bindings_per_stage:   c.int,
-	gl_max_vertex_uniform_components:       c.int,
-	gl_max_combined_texture_image_units:    c.int,
-	d3d11_max_unordered_access_views:       c.int,
-	vk_min_uniform_buffer_offset_alignment: c.int,
+    max_image_size_2d : c.int,
+    max_image_size_cube : c.int,
+    max_image_size_3d : c.int,
+    max_image_size_array : c.int,
+    max_image_array_layers : c.int,
+    max_vertex_attrs : c.int,
+    max_color_attachments : c.int,
+    max_texture_bindings_per_stage : c.int,
+    max_storage_buffer_bindings_per_stage : c.int,
+    max_storage_image_bindings_per_stage : c.int,
+    gl_max_vertex_uniform_components : c.int,
+    gl_max_combined_texture_image_units : c.int,
+    d3d11_max_unordered_access_views : c.int,
+    vk_min_uniform_buffer_offset_alignment : c.int,
 }
 
 /*
@@ -2473,8 +3075,10 @@ Limits :: struct {
     pool slot is unoccupied and can be allocated. When a resource is
     created, first an id is allocated, and the resource pool slot
     is set to state ALLOC. After allocation, the resource is
-    initialized, which may result in the VALID or FAILED state. The
-    reason why allocation and initialization are separate is because
+    initialized, which may result in the VALID, UNSEALED or FAILED state.
+    UNSEALED is a special state for immutable buffers and images which
+    allows to write data into the resource after the creation call.
+    The reason why allocation and initialization are separate is because
     some resource types (e.g. buffers and images) might be asynchronously
     initialized by the user application. If a resource which is not
     in the VALID state is attempted to be used for rendering, rendering
@@ -2484,11 +3088,12 @@ Limits :: struct {
     resource object exists for the provided resource id.
 */
 Resource_State :: enum i32 {
-	INITIAL,
-	ALLOC,
-	VALID,
-	FAILED,
-	INVALID,
+    INITIAL,
+    ALLOC,
+    UNSEALED,
+    VALID,
+    FAILED,
+    INVALID,
 }
 
 /*
@@ -2503,10 +3108,10 @@ Resource_State :: enum i32 {
     The default index type is SG_INDEXTYPE_NONE.
 */
 Index_Type :: enum i32 {
-	DEFAULT,
-	NONE,
-	UINT16,
-	UINT32,
+    DEFAULT,
+    NONE,
+    UINT16,
+    UINT32,
 }
 
 /*
@@ -2521,11 +3126,11 @@ Index_Type :: enum i32 {
     The default image type when creating an image is SG_IMAGETYPE_2D.
 */
 Image_Type :: enum i32 {
-	DEFAULT,
-	_2D,
-	CUBE,
-	_3D,
-	ARRAY,
+    DEFAULT,
+    _2D,
+    CUBE,
+    _3D,
+    ARRAY,
 }
 
 /*
@@ -2551,12 +3156,12 @@ Image_Type :: enum i32 {
     and `@sampler_type`)
 */
 Image_Sample_Type :: enum i32 {
-	DEFAULT,
-	FLOAT,
-	DEPTH,
-	SINT,
-	UINT,
-	UNFILTERABLE_FLOAT,
+    DEFAULT,
+    FLOAT,
+    DEPTH,
+    SINT,
+    UINT,
+    UNFILTERABLE_FLOAT,
 }
 
 /*
@@ -2576,10 +3181,10 @@ Image_Sample_Type :: enum i32 {
     - SG_IMAGESAMPLETYPE_DEPTH => SG_SAMPLERTYPE_COMPARISON
 */
 Sampler_Type :: enum i32 {
-	DEFAULT,
-	FILTERING,
-	NONFILTERING,
-	COMPARISON,
+    DEFAULT,
+    FILTERING,
+    NONFILTERING,
+    COMPARISON,
 }
 
 /*
@@ -2592,12 +3197,12 @@ Sampler_Type :: enum i32 {
     The default primitive type is SG_PRIMITIVETYPE_TRIANGLES.
 */
 Primitive_Type :: enum i32 {
-	DEFAULT,
-	POINTS,
-	LINES,
-	LINE_STRIP,
-	TRIANGLES,
-	TRIANGLE_STRIP,
+    DEFAULT,
+    POINTS,
+    LINES,
+    LINE_STRIP,
+    TRIANGLES,
+    TRIANGLE_STRIP,
 }
 
 /*
@@ -2610,9 +3215,9 @@ Primitive_Type :: enum i32 {
     For the default is SG_FILTER_NEAREST.
 */
 Filter :: enum i32 {
-	DEFAULT,
-	NEAREST,
-	LINEAR,
+    DEFAULT,
+    NEAREST,
+    LINEAR,
 }
 
 /*
@@ -2633,11 +3238,11 @@ Filter :: enum i32 {
     to SG_WRAP_CLAMP_TO_EDGE without a validation error.
 */
 Wrap :: enum i32 {
-	DEFAULT,
-	REPEAT,
-	CLAMP_TO_EDGE,
-	CLAMP_TO_BORDER,
-	MIRRORED_REPEAT,
+    DEFAULT,
+    REPEAT,
+    CLAMP_TO_EDGE,
+    CLAMP_TO_BORDER,
+    MIRRORED_REPEAT,
 }
 
 /*
@@ -2649,10 +3254,10 @@ Wrap :: enum i32 {
     The default border color is SG_BORDERCOLOR_OPAQUE_BLACK
 */
 Border_Color :: enum i32 {
-	DEFAULT,
-	TRANSPARENT_BLACK,
-	OPAQUE_BLACK,
-	OPAQUE_WHITE,
+    DEFAULT,
+    TRANSPARENT_BLACK,
+    OPAQUE_BLACK,
+    OPAQUE_WHITE,
 }
 
 /*
@@ -2666,34 +3271,35 @@ Border_Color :: enum i32 {
     (see doc header section 'ON VERTEX FORMATS').
 */
 Vertex_Format :: enum i32 {
-	INVALID,
-	FLOAT,
-	FLOAT2,
-	FLOAT3,
-	FLOAT4,
-	INT,
-	INT2,
-	INT3,
-	INT4,
-	UINT,
-	UINT2,
-	UINT3,
-	UINT4,
-	BYTE4,
-	BYTE4N,
-	UBYTE4,
-	UBYTE4N,
-	SHORT2,
-	SHORT2N,
-	USHORT2,
-	USHORT2N,
-	SHORT4,
-	SHORT4N,
-	USHORT4,
-	USHORT4N,
-	UINT10_N2,
-	HALF2,
-	HALF4,
+    INVALID,
+    FLOAT,
+    FLOAT2,
+    FLOAT3,
+    FLOAT4,
+    INT,
+    INT2,
+    INT3,
+    INT4,
+    UINT,
+    UINT2,
+    UINT3,
+    UINT4,
+    BYTE4,
+    BYTE4N,
+    UBYTE4,
+    UBYTE4N,
+    SHORT2,
+    SHORT2N,
+    USHORT2,
+    USHORT2N,
+    SHORT4,
+    SHORT4N,
+    USHORT4,
+    USHORT4N,
+    INT10_N2,
+    UINT10_N2,
+    HALF2,
+    HALF4,
 }
 
 /*
@@ -2708,9 +3314,9 @@ Vertex_Format :: enum i32 {
     when creating pipeline objects.
 */
 Vertex_Step :: enum i32 {
-	DEFAULT,
-	PER_VERTEX,
-	PER_INSTANCE,
+    DEFAULT,
+    PER_VERTEX,
+    PER_INSTANCE,
 }
 
 /*
@@ -2722,16 +3328,16 @@ Vertex_Step :: enum i32 {
     other backends will ignore the interior layout of uniform blocks.
 */
 Uniform_Type :: enum i32 {
-	INVALID,
-	FLOAT,
-	FLOAT2,
-	FLOAT3,
-	FLOAT4,
-	INT,
-	INT2,
-	INT3,
-	INT4,
-	MAT4,
+    INVALID,
+    FLOAT,
+    FLOAT2,
+    FLOAT3,
+    FLOAT4,
+    INT,
+    INT2,
+    INT3,
+    INT4,
+    MAT4,
 }
 
 /*
@@ -2769,9 +3375,9 @@ Uniform_Type :: enum i32 {
     at the start of the header.
 */
 Uniform_Layout :: enum i32 {
-	DEFAULT,
-	NATIVE,
-	STD140,
+    DEFAULT,
+    NATIVE,
+    STD140,
 }
 
 /*
@@ -2784,10 +3390,10 @@ Uniform_Layout :: enum i32 {
     The default cull mode is SG_CULLMODE_NONE
 */
 Cull_Mode :: enum i32 {
-	DEFAULT,
-	NONE,
-	FRONT,
-	BACK,
+    DEFAULT,
+    NONE,
+    FRONT,
+    BACK,
 }
 
 /*
@@ -2800,9 +3406,9 @@ Cull_Mode :: enum i32 {
     The default winding is SG_FACEWINDING_CW (clockwise)
 */
 Face_Winding :: enum i32 {
-	DEFAULT,
-	CCW,
-	CW,
+    DEFAULT,
+    CCW,
+    CW,
 }
 
 /*
@@ -2830,15 +3436,15 @@ Face_Winding :: enum i32 {
     The default compare func for samplers is SG_COMPAREFUNC_NEVER.
 */
 Compare_Func :: enum i32 {
-	DEFAULT,
-	NEVER,
-	LESS,
-	EQUAL,
-	LESS_EQUAL,
-	GREATER,
-	NOT_EQUAL,
-	GREATER_EQUAL,
-	ALWAYS,
+    DEFAULT,
+    NEVER,
+    LESS,
+    EQUAL,
+    LESS_EQUAL,
+    GREATER,
+    NOT_EQUAL,
+    GREATER_EQUAL,
+    ALWAYS,
 }
 
 /*
@@ -2862,15 +3468,15 @@ Compare_Func :: enum i32 {
     The default value is SG_STENCILOP_KEEP.
 */
 Stencil_Op :: enum i32 {
-	DEFAULT,
-	KEEP,
-	ZERO,
-	REPLACE,
-	INCR_CLAMP,
-	DECR_CLAMP,
-	INVERT,
-	INCR_WRAP,
-	DECR_WRAP,
+    DEFAULT,
+    KEEP,
+    ZERO,
+    REPLACE,
+    INCR_CLAMP,
+    DECR_CLAMP,
+    INVERT,
+    INCR_WRAP,
+    DECR_WRAP,
 }
 
 /*
@@ -2893,22 +3499,26 @@ Stencil_Op :: enum i32 {
     if the associated blend-op is MIN or MAX.
 */
 Blend_Factor :: enum i32 {
-	DEFAULT,
-	ZERO,
-	ONE,
-	SRC_COLOR,
-	ONE_MINUS_SRC_COLOR,
-	SRC_ALPHA,
-	ONE_MINUS_SRC_ALPHA,
-	DST_COLOR,
-	ONE_MINUS_DST_COLOR,
-	DST_ALPHA,
-	ONE_MINUS_DST_ALPHA,
-	SRC_ALPHA_SATURATED,
-	BLEND_COLOR,
-	ONE_MINUS_BLEND_COLOR,
-	BLEND_ALPHA,
-	ONE_MINUS_BLEND_ALPHA,
+    DEFAULT,
+    ZERO,
+    ONE,
+    SRC_COLOR,
+    ONE_MINUS_SRC_COLOR,
+    SRC_ALPHA,
+    ONE_MINUS_SRC_ALPHA,
+    DST_COLOR,
+    ONE_MINUS_DST_COLOR,
+    DST_ALPHA,
+    ONE_MINUS_DST_ALPHA,
+    SRC_ALPHA_SATURATED,
+    BLEND_COLOR,
+    ONE_MINUS_BLEND_COLOR,
+    BLEND_ALPHA,
+    ONE_MINUS_BLEND_ALPHA,
+    SRC1_COLOR,
+    ONE_MINUS_SRC1_COLOR,
+    SRC1_ALPHA,
+    ONE_MINUS_SRC1_ALPHA,
 }
 
 /*
@@ -2927,12 +3537,12 @@ Blend_Factor :: enum i32 {
     The default value is SG_BLENDOP_ADD.
 */
 Blend_Op :: enum i32 {
-	DEFAULT,
-	ADD,
-	SUBTRACT,
-	REVERSE_SUBTRACT,
-	MIN,
-	MAX,
+    DEFAULT,
+    ADD,
+    SUBTRACT,
+    REVERSE_SUBTRACT,
+    MIN,
+    MAX,
 }
 
 /*
@@ -2949,23 +3559,23 @@ Blend_Op :: enum i32 {
     should be disabled.
 */
 Color_Mask :: enum i32 {
-	DEFAULT = 0,
-	NONE    = 16,
-	R       = 1,
-	G       = 2,
-	RG      = 3,
-	B       = 4,
-	RB      = 5,
-	GB      = 6,
-	RGB     = 7,
-	A       = 8,
-	RA      = 9,
-	GA      = 10,
-	RGA     = 11,
-	BA      = 12,
-	RBA     = 13,
-	GBA     = 14,
-	RGBA    = 15,
+    DEFAULT = 0,
+    NONE = 16,
+    R = 1,
+    G = 2,
+    RG = 3,
+    B = 4,
+    RB = 5,
+    GB = 6,
+    RGB = 7,
+    A = 8,
+    RA = 9,
+    GA = 10,
+    RGA = 11,
+    BA = 12,
+    RBA = 13,
+    GBA = 14,
+    RGBA = 15,
 }
 
 /*
@@ -2987,10 +3597,10 @@ Color_Mask :: enum i32 {
     is _SG_LOADACTION_DEFAULT, the value fields will be ignored).
 */
 Load_Action :: enum i32 {
-	DEFAULT,
-	CLEAR,
-	LOAD,
-	DONTCARE,
+    DEFAULT,
+    CLEAR,
+    LOAD,
+    DONTCARE,
 }
 
 /*
@@ -3002,9 +3612,9 @@ Load_Action :: enum i32 {
     SG_STOREACTION_DONTCARE:    allows the GPU to discard the rendered content
 */
 Store_Action :: enum i32 {
-	DEFAULT,
-	STORE,
-	DONTCARE,
+    DEFAULT,
+    STORE,
+    DONTCARE,
 }
 
 /*
@@ -3020,27 +3630,27 @@ Store_Action :: enum i32 {
       stored back into the render attachment or discarded
 */
 Color_Attachment_Action :: struct {
-	load_action:  Load_Action,
-	store_action: Store_Action,
-	clear_value:  Color,
+    load_action : Load_Action,
+    store_action : Store_Action,
+    clear_value : Color,
 }
 
 Depth_Attachment_Action :: struct {
-	load_action:  Load_Action,
-	store_action: Store_Action,
-	clear_value:  f32,
+    load_action : Load_Action,
+    store_action : Store_Action,
+    clear_value : f32,
 }
 
 Stencil_Attachment_Action :: struct {
-	load_action:  Load_Action,
-	store_action: Store_Action,
-	clear_value:  u8,
+    load_action : Load_Action,
+    store_action : Store_Action,
+    clear_value : u8,
 }
 
 Pass_Action :: struct {
-	colors:  [8]Color_Attachment_Action,
-	depth:   Depth_Attachment_Action,
-	stencil: Stencil_Attachment_Action,
+    colors : [8]Color_Attachment_Action,
+    depth : Depth_Attachment_Action,
+    stencil : Stencil_Attachment_Action,
 }
 
 /*
@@ -3062,7 +3672,14 @@ Pass_Action :: struct {
 
     The width and height *must* be > 0.
 
-    Additionally the following backend API specific objects must be passed in
+    The boolean `sg_swapchain.invalid` is used to communicate an invalid
+    swapchain state to sokol-gfx (for instance the swapchain code outside of
+    sokol-gfx not being able to create swapchain surfaces). When the .invalid
+    boolean is set to true, all other sg_swapchain struct items must be zeroed
+    (checked in the validation layer), and all rendering in this swapchain-pass
+    will be silently skipped.
+
+    For valid swapchains, the following backend API specific objects must be passed in
     as 'type erased' void pointers:
 
     GL:
@@ -3109,49 +3726,50 @@ Pass_Action :: struct {
     as an example.
 */
 Metal_Swapchain :: struct {
-	current_drawable:      rawptr,
-	depth_stencil_texture: rawptr,
-	msaa_color_texture:    rawptr,
+    current_drawable : rawptr,
+    depth_stencil_texture : rawptr,
+    msaa_color_texture : rawptr,
 }
 
 D3d11_Swapchain :: struct {
-	render_view:        rawptr,
-	resolve_view:       rawptr,
-	depth_stencil_view: rawptr,
+    render_view : rawptr,
+    resolve_view : rawptr,
+    depth_stencil_view : rawptr,
 }
 
 Wgpu_Swapchain :: struct {
-	render_view:        rawptr,
-	resolve_view:       rawptr,
-	depth_stencil_view: rawptr,
+    render_view : rawptr,
+    resolve_view : rawptr,
+    depth_stencil_view : rawptr,
 }
 
 Vulkan_Swapchain :: struct {
-	render_image:               rawptr,
-	render_view:                rawptr,
-	resolve_image:              rawptr,
-	resolve_view:               rawptr,
-	depth_stencil_image:        rawptr,
-	depth_stencil_view:         rawptr,
-	render_finished_semaphore:  rawptr,
-	present_complete_semaphore: rawptr,
+    render_image : rawptr,
+    render_view : rawptr,
+    resolve_image : rawptr,
+    resolve_view : rawptr,
+    depth_stencil_image : rawptr,
+    depth_stencil_view : rawptr,
+    render_finished_semaphore : rawptr,
+    present_complete_semaphore : rawptr,
 }
 
 Gl_Swapchain :: struct {
-	framebuffer: u32,
+    framebuffer : u32,
 }
 
 Swapchain :: struct {
-	width:        c.int,
-	height:       c.int,
-	sample_count: c.int,
-	color_format: Pixel_Format,
-	depth_format: Pixel_Format,
-	metal:        Metal_Swapchain,
-	d3d11:        D3d11_Swapchain,
-	wgpu:         Wgpu_Swapchain,
-	vulkan:       Vulkan_Swapchain,
-	gl:           Gl_Swapchain,
+    invalid : bool,
+    width : c.int,
+    height : c.int,
+    sample_count : c.int,
+    color_format : Pixel_Format,
+    depth_format : Pixel_Format,
+    metal : Metal_Swapchain,
+    d3d11 : D3d11_Swapchain,
+    wgpu : Wgpu_Swapchain,
+    vulkan : Vulkan_Swapchain,
+    gl : Gl_Swapchain,
 }
 
 /*
@@ -3182,9 +3800,9 @@ Swapchain :: struct {
         });
 */
 Attachments :: struct {
-	colors:        [8]View,
-	resolves:      [8]View,
-	depth_stencil: View,
+    colors : [8]View,
+    resolves : [8]View,
+    depth_stencil : View,
 }
 
 /*
@@ -3222,13 +3840,24 @@ Attachments :: struct {
         sg_begin_pass(&(sg_pass){ .compute = true });
 */
 Pass :: struct {
-	_:           u32,
-	compute:     bool,
-	action:      Pass_Action,
-	attachments: Attachments,
-	swapchain:   Swapchain,
-	label:       cstring,
-	_:           u32,
+    _ : u32,
+    compute : bool,
+    action : Pass_Action,
+    attachments : Attachments,
+    swapchain : Swapchain,
+    label : cstring,
+    _ : u32,
+}
+
+/*
+    sg_pass_state
+
+    Result of sg_query_pass_state().
+*/
+Pass_State :: enum i32 {
+    NONE,
+    RENDER,
+    COMPUTE,
 }
 
 /*
@@ -3317,14 +3946,12 @@ Pass :: struct {
     chunks of vertex- and/or index-data into the same buffer objects.
 */
 Bindings :: struct {
-	_:                     u32,
-	vertex_buffers:        [8]Buffer,
-	vertex_buffer_offsets: [8]c.int,
-	index_buffer:          Buffer,
-	index_buffer_offset:   c.int,
-	views:                 [32]View,
-	samplers:              [12]Sampler,
-	_:                     u32,
+    vertex_buffers : [8]Buffer,
+    vertex_buffer_offsets : [8]c.int,
+    index_buffer : Buffer,
+    index_buffer_offset : c.int,
+    views : [32]View,
+    samplers : [14]Sampler,
 }
 
 /*
@@ -3339,21 +3966,51 @@ Bindings :: struct {
     .storage_buffer (default: false)
         the buffer will be bound as storage buffer via storage-buffer-view
         in sg_bindings.views[]
-    .immutable (default: true)
-        the buffer content will never be updated from the CPU side (but
-        may be written to by a compute shader)
-    .dynamic_update (default: false)
-        the buffer content will be infrequently updated from the CPU side
-    .stream_upate (default: false)
-        the buffer content will be updated each frame from the CPU side
+    .indirect_buffer (default: false)
+        the buffer will be used to provide indirect draw- or dispatch-
+        parameters in sg_draw_indirect() or sg_dispatch_indirect().
+        Requires sg_features.compute, and the buffer size must be
+        a multiple of 4. Combine with .storage_buffer to write the arguments
+        in a compute shader. Cannot be combined with .staging_buffer or
+        .staging_index_buffer.
+    .staging_buffer (default: false)
+        the buffer cannot be bound as rendering or compute resource and
+        can only be used as copy source, used together with .write_transient
+        for uploading CPU data into GPU buffers or images via a combination
+        of `sg_write_buffer_transient()` followed by `sg_copy_buffer_to_buffer()`
+        or `sg_copy_buffer_to_image()`
+    .staging_index_buffer (default: false)
+        special staging buffer type for WebGL2 for copying data into index
+        buffers (in WebGL2 such copies are only allowed between index buffers)
+    .write_unsealed (default: false)
+        when true, creates an immutable buffer in 'unsealed' resource state,
+        unsealed buffers can be populated with data by one or multiple
+        `sg_write_buffer_unsealed()` calls before being 'sealed' by
+        calling `sg_seal_buffer()` which transitions from 'unsealed'
+        to 'valid' resource state
+    .write_transient (default: false)
+        the buffer is going to be used as destination in
+        sg_write_buffer_transient() calls, write-transient buffers are used for
+        scenarios where data that's written from the CPU side is consumed in the
+        same frame by the GPU-side and doesn't need to survive into the next
+        frame
+    .copy_src (default: false)
+        the buffer is used as source in a sg_copy_buffer_to_buffer()
+        or sg_copy_buffer_to_image() call
+    .copy_dst (default: false)
+        the buffer is used as destination in an sg_copy_buffer_to_buffer() call
 */
 Buffer_Usage :: struct {
-	vertex_buffer:  bool,
-	index_buffer:   bool,
-	storage_buffer: bool,
-	immutable:      bool,
-	dynamic_update: bool,
-	stream_update:  bool,
+    vertex_buffer : bool,
+    index_buffer : bool,
+    storage_buffer : bool,
+    indirect_buffer : bool,
+    staging_buffer : bool,
+    staging_index_buffer : bool,
+    write_unsealed : bool,
+    write_transient : bool,
+    copy_src : bool,
+    copy_dst : bool,
 }
 
 /*
@@ -3364,26 +4021,20 @@ Buffer_Usage :: struct {
     The default configuration is:
 
     .size:      0       (*must* be >0 for buffers without data)
-    .usage      { .vertex_buffer = true, .immutable = true }
-    .data.ptr   0       (*must* be valid for immutable buffers without storage buffer usage)
-    .data.size  0       (*must* be > 0 for immutable buffers without storage buffer usage)
+    .usage      { .vertex_buffer = true }
+    .data.ptr   0
+    .data.size  0
     .label      0       (optional string label)
 
     For immutable buffers which are initialized with initial data,
     keep the .size item zero-initialized, and set the size together with the
     pointer to the initial data in the .data item.
 
-    For immutable or mutable buffers without initial data, keep the .data item
-    zero-initialized, and set the buffer size in the .size item instead.
+    For buffers without initial data, keep the .data item zero-initialized, and
+    set the buffer size in the .size item instead.
 
-    You can also set both size values, but currently both size values must
-    be identical (this may change in the future when the dynamic resource
-    management may become more flexible).
-
-    NOTE: Immutable buffers without storage-buffer-usage *must* be created
-    with initial content, this restriction doesn't apply to storage buffer usage,
-    because storage buffers may also get their initial content by running
-    a compute shader on them.
+    You can also set both size values, but both size values must
+    be identical.
 
     NOTE: Buffers without initial data will have undefined content, e.g.
     do *not* expect the buffer to be zero-initialized!
@@ -3393,35 +4044,31 @@ Buffer_Usage :: struct {
     The following struct members allow to inject your own GL, Metal
     or D3D11 buffers into sokol_gfx:
 
-    .gl_buffers[SG_NUM_INFLIGHT_FRAMES]
-    .mtl_buffers[SG_NUM_INFLIGHT_FRAMES]
+    .gl_buffer
+    .mtl_buffer
     .d3d11_buffer
+    .wgpu_buffer
 
     You must still provide all other struct items except the .data item, and
     these must match the creation parameters of the native buffers you provide.
-    For sg_buffer_desc.usage.immutable buffers, only provide a single native
-    3D-API buffer, otherwise you need to provide SG_NUM_INFLIGHT_FRAMES buffers
-    (only for GL and Metal, not D3D11). Providing multiple buffers for GL and
-    Metal is necessary because sokol_gfx will rotate through them when calling
-    sg_update_buffer() to prevent lock-stalls.
 
-    Note that it is expected that immutable injected buffer have already been
+    Note that it is expected that injected buffer have already been
     initialized with content, and the .content member must be 0!
 
     Also you need to call sg_reset_state_cache() after calling native 3D-API
     functions, and before calling any sokol_gfx function.
 */
 Buffer_Desc :: struct {
-	_:            u32,
-	size:         c.size_t,
-	usage:        Buffer_Usage,
-	data:         Range,
-	label:        cstring,
-	gl_buffers:   [2]u32,
-	mtl_buffers:  [2]rawptr,
-	d3d11_buffer: rawptr,
-	wgpu_buffer:  rawptr,
-	_:            u32,
+    _ : u32,
+    size : c.size_t,
+    usage : Buffer_Usage,
+    data : Range,
+    label : cstring,
+    gl_buffer : u32,
+    mtl_buffer : rawptr,
+    d3d11_buffer : rawptr,
+    wgpu_buffer : rawptr,
+    _ : u32,
 }
 
 /*
@@ -3433,7 +4080,7 @@ Buffer_Desc :: struct {
         the image can be used as parent resource of a storage-image-view,
         which allows compute shaders to write to the image in a compute
         pass (for read-only access in compute shaders bind the image
-        via a texture view instead
+        via a texture view instead)
     .color_attachment (default: false)
         the image can be used as parent resource of a color-attachment-view,
         which is then passed into sg_begin_pass via sg_pass.attachments.colors[]
@@ -3446,26 +4093,38 @@ Buffer_Desc :: struct {
         the image can be used as parent resource of a depth-stencil-attachmnet-view
         which is then passes into sg_begin_pass via sg_pass.attachments.depth_stencil
         as depth-stencil-buffer
-    .immutable (default: true)
-        the image content cannot be updated from the CPU side
-        (but may be updated by the GPU in a render- or compute-pass)
-    .dynamic_update (default: false)
-        the image content is updated infrequently by the CPU
-    .stream_update (default: false)
-        the image content is updated each frame by the CPU via
+    .write_unsealed (default: false)
+        when true, creates an immutable image in 'unsealed' resource state,
+        unsealed images can be populated with data by one or multiple
+        `sg_write_image_unsealed()` calls before being 'sealed' by
+        calling `sg_seal_image()` which transitions from 'unsealed'
+        to 'valid' resource state
+    .write_transient (default: false)
+        the image is going to be used as destination in
+        sg_write_image_transient() calls, write-transient images are used for
+        scenarios where data that's written from the CPU side is consumed in the
+        same frame by the GPU-side and doesn't need to survive into the next
+        frame
+    .copy_src (default: false)
+        the image is going to be used as source in an `sg_copy_image_to_image()`
+        call
+    .copy_dst (default: false)
+        the image is going to be used as destination in an `sg_copy_buffer_to_image()`
+        or `sg_copy_image_to_image()` call
 
     Note that creating a texture view from the image to be used for
     texture-sampling in vertex-, fragment- or compute-shaders
     is always implicitly allowed.
 */
 Image_Usage :: struct {
-	storage_image:            bool,
-	color_attachment:         bool,
-	resolve_attachment:       bool,
-	depth_stencil_attachment: bool,
-	immutable:                bool,
-	dynamic_update:           bool,
-	stream_update:            bool,
+    storage_image : bool,
+    color_attachment : bool,
+    resolve_attachment : bool,
+    depth_stencil_attachment : bool,
+    write_unsealed : bool,
+    write_transient : bool,
+    copy_src : bool,
+    copy_dst : bool,
 }
 
 /*
@@ -3474,47 +4133,337 @@ Image_Usage :: struct {
     Allows to query the type of a view object via the function sg_query_view_type()
 */
 View_Type :: enum i32 {
-	INVALID,
-	STORAGEBUFFER,
-	STORAGEIMAGE,
-	TEXTURE,
-	COLORATTACHMENT,
-	RESOLVEATTACHMENT,
-	DEPTHSTENCILATTACHMENT,
+    INVALID,
+    STORAGEBUFFER,
+    STORAGEIMAGE,
+    TEXTURE,
+    COLORATTACHMENT,
+    RESOLVEATTACHMENT,
+    DEPTHSTENCILATTACHMENT,
 }
 
 /*
-    sg_image_data
+    sg_image_extent
 
-    Defines the content of an image through an array of sg_range structs, each
-    range pointing to the pixel data for one mip-level. For array-, cubemap- and
-    3D-images each mip-level contains all slice-surfaces for that mip-level in a
-    single tightly packed memory block.
-
-    The size of a single surface in a mip-level for a regular 2D texture
-    can be computed via:
-
-        sg_query_surface_pitch(pixel_format, mip_width, mip_height, 1);
-
-    For array- and 3d-images the size of a single miplevel is:
-
-        num_slices * sg_query_surface_pitch(pixel_format, mip_width, mip_height, 1);
-
-    For cubemap-images the size of a single mip-level is:
-
-        6 * sg_query_surface_pitch(pixel_format, mip_width, mip_height, 1);
-
-    The order of cubemap-faces is in a mip-level data chunk is:
-
-        [0] => +X
-        [1] => -X
-        [2] => +Y
-        [3] => -Y
-        [4] => +Z
-        [5] => -Z
+    Defines the size of a region within an image's mip level.
 */
-Image_Data :: struct {
-	mip_levels: [16]Range,
+Image_Extent :: struct {
+    width : c.int,
+    height : c.int,
+    num_slices : c.int,
+}
+
+/*
+    sg_image_location
+
+    Describes a source or destination location in an image.
+*/
+Image_Location :: struct {
+    image : Image,
+    mip_level : c.int,
+    x : c.int,
+    y : c.int,
+    slice : c.int,
+}
+
+/*
+    sg_write_image_source
+
+    Describes the data to be written from CPU memory into an image:
+
+    .data
+        Pointer to and size (in bytes) of the data in CPU memory
+    .offset
+        Optional offset that's added to data.ptr
+    .bytes_per_row
+        Optional number of bytes between rows of image data,
+        can be left zero-initialized when the image data is tighly packed
+        (e.g. no gaps between rows). For uncompressed pixel formats,
+        .bytes_per_row must be a multiple of the pixel size in bytes
+        (e.g. for RGBA4 a multiple of 4), for compressed pixel formats,
+        .bytes_per_row must be a multiple of the compression block
+        size in bytes
+    .bytes_per_slice
+        Optional number of bytes of between the start of array/cubemap/volume
+        slices, can be left zero-initialized when the image data is tightly
+        packed (e.g. no gaps between slices). Must be a multiple of
+        .bytes_per_row
+
+    NOTE: use the helper functions sg_query_row_pitch() and sg_query_surface_pitch()
+    to compute values compatible with the .bytes_per_row and .bytes_per_slice
+    restrictions.
+*/
+Write_Image_Source :: struct {
+    data : Range,
+    offset : c.size_t,
+    bytes_per_row : c.int,
+    bytes_per_slice : c.int,
+}
+
+/*
+    sg_write_image_desc
+
+    Describes a write operation into a single mipmap from CPU memory into
+    an image object. Parameter of the sg_write_image_*() functions.
+
+    .src
+        Defines the location and layout of the source data in CPU memory.
+        See documentation of the struct `sg_write_image_source` for details.
+    .dst
+        Defines the destination image object and the location of the
+        destination region to write the data to. See documentation of the
+        struct `sg_image_location` for details.
+    .size
+        Defines the size of the destination region. See the documentation
+        of the struct `sg_image_extent` for details.
+
+    Note the following rules for zero-initialized default values:
+
+    .src.bytes_per_row
+        Default-zero indicates that the source data is layed out as a tightly
+        packed complete mip-map (e.g. when writing data into miplevel 0 of
+        a 256x256 RGBA8 image, .src.bytes_per_row will be 1024.
+    .src.bytes_per_slice
+        Same as above, default-zero indicates that the source data is layed
+        out as a tightly packed complete mip-map (e.g. when writing data into
+        miplevel 0 of a 256x256 image, .src.bytes_per_slice will be 256*256*4).
+    .size.width, .size.height, .size.num_slices
+        Default-zero means 'the remaining width, height and num_slices' taking
+        .dst.x/y/slice into account. E.g. when .dst.x/y/num_slices are all zero,
+        .size.width/height/num_slices for instance for a 256x256 cubemap the
+        default sizes are: .width=256, .height=256, .num_slices=6
+*/
+Write_Image_Desc :: struct {
+    src : Write_Image_Source,
+    dst : Image_Location,
+    size : Image_Extent,
+}
+
+/*
+    sg_buffer_location
+
+    Describes the source or destination location in a buffer.
+
+    Caveats:
+        - .offset must be 4-byte aligned (ensured by the validation layer)
+*/
+Buffer_Location :: struct {
+    buffer : Buffer,
+    offset : c.size_t,
+}
+
+/*
+    sg_buffer_image_location
+
+    A buffer location for image data with row- and surface-pitch.
+
+    Caveats (all checked by the validation layer):
+        - .offset must be a multiple of the destination image pixel- or
+          compression-block size
+        - .bytes_per_row must be a multiple of the destination image's
+          per-pixel or per-compression-block size
+        - .bytes_per_slice must be a multiple of .bytes_per_row
+*/
+Buffer_Image_Location :: struct {
+    buffer : Buffer,
+    offset : c.size_t,
+    bytes_per_row : c.int,
+    bytes_per_slice : c.int,
+}
+
+/*
+    sg_write_buffer_source
+
+    Describes the CPU-side source data to be written into a buffer.
+
+    .data
+        Pointer to and size of the data in CPU memory
+    .offset
+        Optional offset that's added to data.ptr
+*/
+Write_Buffer_Source :: struct {
+    data : Range,
+    offset : c.size_t,
+}
+
+/*
+    sg_write_buffer_desc
+
+    Describes a write operation into a buffer from CPU memory into
+    a buffer object. Parameter of the sg_write_buffer_*() functions.
+
+    .src
+        Defines the location of the source data in CPU memory.
+        See documentation of the struct `sg_write_buffer_source` for details.
+    .dst
+        Defines the destination buffer object and offset into the buffer's
+        memory.
+    .size
+        Number of bytes to be copied. When this is default-zero, the
+        size will be taken from .src.data.size instead.
+*/
+Write_Buffer_Desc :: struct {
+    src : Write_Buffer_Source,
+    dst : Buffer_Location,
+    size : c.size_t,
+}
+
+/*
+    sg_copy_buffer_to_buffer_desc
+
+    Describes a buffer-to-buffer copy operation via sg_copy_buffer_to_buffer()
+
+    .src
+        .buffer     the source buffer
+        .offset     byte offset into the source buffer
+    .dst
+        .buffer     the destination buffer
+        .offset     byte offset into the destination buffer
+    .size           number of bytes to copy (must be > 0)
+
+    Caveats (all checked by the validation layer):
+        - sg_copy_buffer_to_buffer() must be called outside a pass
+        - the source buffer must have been created with .usage.copy_src
+        - the destination buffer must have been created with .usage.copy_dst
+        - the source and destination buffer cannot be identical
+        - src and dst offset must be 4-byte aligned
+        - WebGL2 specific: when copying into an index buffer, the source
+          buffer must have been created with .usage.index_buffer or
+          .usage.staging_index_buffer (this requirement can be checked
+          via `sg_query_features().separate_buffer_types`)
+*/
+Copy_Buffer_To_Buffer_Desc :: struct {
+    src : Buffer_Location,
+    dst : Buffer_Location,
+    size : c.size_t,
+}
+
+/*
+    sg_copy_buffer_to_image_desc
+
+    Describes a buffer-to-image copy operation via sg_copy_buffer_to_image():
+
+    .src
+        .buffer             the source buffer
+        .offset             offset into the buffer
+        .bytes_per_row      row pitch in bytes of the source data (default: see below)
+        .bytes_per_slice    slice pitch in bytes of the source data (default: see below)
+    .dst
+        .image              the destination image
+        .mip_level          the mip level to copy to
+        .x, .y              destination [x,y] coordinate
+        .slice              destination array or 3d slice
+    .size
+        .width              copy region width in pixels
+        .height             copy region height in pixels
+        .num_slices         number of array or 3d slices to copy
+
+    Note on default values:
+
+        The default values are the same as sg_write_image_desc, which may
+        be a bit unintuitive for a copy operation. TL;DR: the defaults
+        are for copying a whole, tightly packed mip level into the
+        destination image:
+
+        .src.bytes_per_row
+            Default is the row pitch of the selected destination image miplevel
+            (e.g. *not* computed from the copy-width)
+        .src.bytes_per_slice
+            Likewise, the default is the slice pitch of the destination image
+            mip level (e.g. *not* computed from the copy width and height)
+        .size
+            The size default is the 'rest after offset' for the destination mip
+            level, e.g.:
+                .size.width = mip_width - .dst.x
+                .size.height = mip_height - .dst.y
+                .size.num_slices = mip_depth_or_slices - .dst.slice
+
+    Caveats (all checked by the validation layer or via logged errors and warnings):
+        - sg_copy_buffer_to_image() must be called outside a pass
+        - for compressed image formats, .size.width and .size.height must be
+          a multiple of the compression block size or fall on the mip level
+          width / height
+        - the source buffer must have been created with .usage.copy_src
+        - the destination image must have been created with .usage.copy_dst
+        - the source buffer type cannot be .usage.staging_index_buffer
+        - the source buffer type cannot be .usage.index_buffer when
+          `sg_query_features().separate_buffer_types` is true (this is a
+           WebGL2 restriction)
+        - only .usage.staging_buffer sources are allowed when
+          `sg_query_features().copy_buffer_to_image_relaxed_buffer_type` is false
+          (this is a D3D11 restriction)
+        - when copying from a *non-staging buffer*, .src.bytes_per_row must be a
+          multiple of 256 when `sg_query_features().copy_buffer_to_image_relaxed_bytes_per_row`
+          is false (this is a WebGPU restriction)
+        - 'fuzzy' GL restriction (this is not currently enforced by the validation layer):
+          when copying into compressed textures, the source data must be tightly packed
+          (e.g. .src.bytes_per_row and .src.bytes_per_slice will be ignored)
+        - On the Apple GL/GLES3 backends, when calling `sg_copy_buffer_to_image()`
+          from a non-staging buffer, the source buffer offset is ignored because
+          of a GL driver bug (which is unlikely to be fixed because
+          GL on macOS is long deprecated), sokol_gfx.h will log a one-time message
+          when the bug would be triggered. For copying from staging buffers, the
+          offset works because of a special workaround in the sokol-gfx GL backend
+          (staging buffers are actually heap memory allocations).
+*/
+Copy_Buffer_To_Image_Desc :: struct {
+    src : Buffer_Image_Location,
+    dst : Image_Location,
+    size : Image_Extent,
+}
+
+/*
+    sg_copy_image_to_image_desc
+
+    Describes an image-to-image copy operation via sg_copy_image_to_image().
+
+    .src
+        .image          the source image
+        .mip_level      the source mip level
+        .x, .y          the source x,y location
+        .slice          the array or 3d slice
+    .dst
+        .image          the destination image
+        .mip_level      the destination mip level
+        .x, .y          the destination x,y location
+        .slice          the array or 3d slice
+    .size
+        .width          copy region width in pixels
+        .height         copy region height in pixels
+        .num_slices     number of array or 3d slices to copy
+
+    Note on default values:
+
+        .size
+            The size default is the 'rest after offset' for the source mip
+            level, e.g.:
+                .size.width = src_mip_width - .src.x
+                .size.height = src_mip_height - .src.y
+                .size.num_slices = src_mip_depth_or_slices - .src.slice
+
+    Caveats (all checked by the validation layer):
+        - sg_copy_image_to_image() must be called outside a pass
+        - for compressed image formats, .size.width and .size.height must be
+          a multiple of the compression block size or fall on the mip level
+          width / height
+        - the source and destination image must not be the same
+        - the source image must have been created with .usage.copy_src
+        - the destination image must have been created with .usage.copy_dst
+        - the source and destination image pixel format must be identical
+        - copying between 3D images and non-3D-images is not allowed
+        - copying between multi-sampled images is not allowed
+        - copying into pass attachments is not allowed (from pass attachments
+          is fine)
+        - when sg_features.copy_image_to_image_relaxed_pixel_format is false, the
+          pixel format must be renderable (this restriction applies to GL < 4.3
+          and GLES < 3.2, e.g. also on WebGL2)
+        - when copying between depth- or depth-stencil-images, only
+          entire mip levels can be copied
+*/
+Copy_Image_To_Image_Desc :: struct {
+    src : Image_Location,
+    dst : Image_Location,
+    size : Image_Extent,
 }
 
 /*
@@ -3525,14 +4474,14 @@ Image_Data :: struct {
     The default configuration is:
 
     .type               SG_IMAGETYPE_2D
-    .usage              .immutable = true
+    .usage              all false (implies usage as regular texture)
     .width              0 (must be set to >0)
     .height             0 (must be set to >0)
     .num_slices         1 (3D textures: depth; array textures: number of layers)
     .num_mipmaps        1
     .pixel_format       SG_PIXELFORMAT_RGBA8 for textures, or sg_desc.environment.defaults.color_format for render targets
     .sample_count       1 for textures, or sg_desc.environment.defaults.sample_count for render targets
-    .data               an sg_image_data struct to define the initial content
+    .data               optional ptr/size pair with complete and tightly packed initial data
     .label              0 (optional string label for trace hooks)
 
     Q: Why is the default sample_count for render targets identical with the
@@ -3546,22 +4495,50 @@ Image_Data :: struct {
 
     NOTE:
 
-    Regular images used as texture binding with usage.immutable must be fully
-    initialized by providing a valid .data member which points to initialization
-    data.
+    When initial data is provided via sg_image_desc.data, it must be the complete
+    and tightly packed data for all mip levels and slices in one continuous block
+    of memory. For a more flexible initialization of the initial image content,
+    use sg_write_image_unsealed() instead.
 
-    Images with usage.*_attachment or usage.storage_image must
-    *not* be created with initial content. Be aware that the initial
-    content of pass attachment and storage images is undefined
-    (not guaranteed to be zeroed).
+    The size of a single surface in a mip-level for a regular 2D texture
+    can be computed via:
+
+        sg_query_surface_pitch(pixel_format, mip_width, mip_height, 1);
+
+    For array-images the size of a single miplevel is:
+
+        num_slices * sg_query_surface_pitch(pixel_format, mip_width, mip_height, 1);
+
+    For 3d-images the size of a single miplevel is:
+
+        max(1, num_slices >> mip_level) * sg_query_surface_pitch(pixel_format, mip_width, mip_height, 1);
+
+    For cubemap-images the size of a single mip-level is:
+
+        6 * sg_query_surface_pitch(pixel_format, mip_width, mip_height, 1);
+
+    The order of cubemap-faces is in a mip-level data chunk is:
+
+        [0] => +X
+        [1] => -X
+        [2] => +Y
+        [3] => -Y
+        [4] => +Z
+        [5] => -Z
+
+
+    Images with usage.*_attachment must *not* be created with initial content.
+    Be aware that the initial content of pass attachments and storage images
+    without initial data is undefined (not guaranteed to be zeroed).
 
     ADVANCED TOPIC: Injecting native 3D-API textures:
 
     The following struct members allow to inject your own GL, Metal or D3D11
     textures into sokol_gfx:
 
-    .gl_textures[SG_NUM_INFLIGHT_FRAMES]
-    .mtl_textures[SG_NUM_INFLIGHT_FRAMES]
+    .gl_texture
+    .gl_texture_target
+    .mtl_texture
     .d3d11_texture
     .wgpu_texture
 
@@ -3573,23 +4550,23 @@ Image_Data :: struct {
     documentation for more details).
 */
 Image_Desc :: struct {
-	_:                 u32,
-	type:              Image_Type,
-	usage:             Image_Usage,
-	width:             c.int,
-	height:            c.int,
-	num_slices:        c.int,
-	num_mipmaps:       c.int,
-	pixel_format:      Pixel_Format,
-	sample_count:      c.int,
-	data:              Image_Data,
-	label:             cstring,
-	gl_textures:       [2]u32,
-	gl_texture_target: u32,
-	mtl_textures:      [2]rawptr,
-	d3d11_texture:     rawptr,
-	wgpu_texture:      rawptr,
-	_:                 u32,
+    _ : u32,
+    type : Image_Type,
+    usage : Image_Usage,
+    width : c.int,
+    height : c.int,
+    num_slices : c.int,
+    num_mipmaps : c.int,
+    pixel_format : Pixel_Format,
+    sample_count : c.int,
+    data : Range,
+    label : cstring,
+    gl_texture : u32,
+    gl_texture_target : u32,
+    mtl_texture : rawptr,
+    d3d11_texture : rawptr,
+    wgpu_texture : rawptr,
+    _ : u32,
 }
 
 /*
@@ -3610,24 +4587,24 @@ Image_Desc :: struct {
     .max_anisotropy     1 (must be 1..16)
 */
 Sampler_Desc :: struct {
-	_:              u32,
-	min_filter:     Filter,
-	mag_filter:     Filter,
-	mipmap_filter:  Filter,
-	wrap_u:         Wrap,
-	wrap_v:         Wrap,
-	wrap_w:         Wrap,
-	min_lod:        f32,
-	max_lod:        f32,
-	border_color:   Border_Color,
-	compare:        Compare_Func,
-	max_anisotropy: u32,
-	label:          cstring,
-	gl_sampler:     u32,
-	mtl_sampler:    rawptr,
-	d3d11_sampler:  rawptr,
-	wgpu_sampler:   rawptr,
-	_:              u32,
+    _ : u32,
+    min_filter : Filter,
+    mag_filter : Filter,
+    mipmap_filter : Filter,
+    wrap_u : Wrap,
+    wrap_v : Wrap,
+    wrap_w : Wrap,
+    min_lod : f32,
+    max_lod : f32,
+    border_color : Border_Color,
+    compare : Compare_Func,
+    max_anisotropy : u32,
+    label : cstring,
+    gl_sampler : u32,
+    mtl_sampler : rawptr,
+    d3d11_sampler : rawptr,
+    wgpu_sampler : rawptr,
+    _ : u32,
 }
 
 /*
@@ -3706,11 +4683,14 @@ Sampler_Desc :: struct {
 
     - storage-buffer bindings must provide the following information:
         - the shader stage the storage buffer appears in (SG_SHADERSTAGE_*)
-        - whether the storage buffer is readonly
+        - whether the storage buffer is readonly (must be true in vertex shaders)
         - backend specific bindslots:
             - HLSL:
-                - for storage buffer bindings: `register(t0..31)`
+                - for readonly storage buffer bindings: `register(t0..31)`
                 - for read/write storage buffer bindings: `register(u0..31)`
+                  in compute shaders, and `register(uN..31)` in fragment shaders
+                  where N must be >= the number of color attachments used
+                  in the fragment shader
             - MSL: the buffer attribute `[[buffer(8..23)]]`
             - WGSL: the binding in `@group(1) @binding(0..127)`
             - GL: the binding in `layout(binding=0..sg_limits.max_storage_buffer_bindings_per_stage)`
@@ -3733,9 +4713,9 @@ Sampler_Desc :: struct {
         - the shader stage the sampler appears in (SG_SHADERSTAGE_*)
         - the sampler type (SG_SAMPLERTYPE_*)
         - backend specific bindslots:
-            - HLSL: the sampler register `register(s0..11)`
-            - MSL: the sampler attribute `[[sampler(0..11)]]`
-            - WGSL: the binding in `@group(0) @binding(0..127)`
+            - HLSL: the sampler register `register(s0..13)`
+            - MSL: the sampler attribute `[[sampler(0..13)]]`
+            - WGSL: the binding in `@group(1) @binding(0..127)`
 
     - reflection information for each texture-sampler pair used by
       the shader:
@@ -3743,6 +4723,9 @@ Sampler_Desc :: struct {
         - the texture's array index in the sg_shader_desc.views[] array
         - the sampler's array index in the sg_shader_desc.samplers[] array
         - GLSL only: the name of the combined image-sampler object
+
+      On non-GL backends, textures read without a sampler do not need a
+      texture-sampler pair. GL requires a pair for every texture binding.
 
     The number and order of items in the sg_shader_desc.attrs[]
     array corresponds to the items in sg_pipeline_desc.layout.attrs.
@@ -3775,126 +4758,126 @@ Sampler_Desc :: struct {
     behavior when compiling source code.
 */
 Shader_Stage :: enum i32 {
-	NONE,
-	VERTEX,
-	FRAGMENT,
-	COMPUTE,
+    NONE,
+    VERTEX,
+    FRAGMENT,
+    COMPUTE,
 }
 
 Shader_Function :: struct {
-	source:         cstring,
-	bytecode:       Range,
-	entry:          cstring,
-	d3d11_target:   cstring,
-	d3d11_filepath: cstring,
+    source : cstring,
+    bytecode : Range,
+    entry : cstring,
+    d3d11_target : cstring,
+    d3d11_filepath : cstring,
 }
 
 Shader_Attr_Base_Type :: enum i32 {
-	UNDEFINED,
-	FLOAT,
-	SINT,
-	UINT,
+    UNDEFINED,
+    FLOAT,
+    SINT,
+    UINT,
 }
 
 Shader_Vertex_Attr :: struct {
-	base_type:      Shader_Attr_Base_Type,
-	glsl_name:      cstring,
-	hlsl_sem_name:  cstring,
-	hlsl_sem_index: u8,
+    base_type : Shader_Attr_Base_Type,
+    glsl_name : cstring,
+    hlsl_sem_name : cstring,
+    hlsl_sem_index : u8,
 }
 
 Glsl_Shader_Uniform :: struct {
-	type:        Uniform_Type,
-	array_count: u16,
-	glsl_name:   cstring,
+    type : Uniform_Type,
+    array_count : u16,
+    glsl_name : cstring,
 }
 
 Shader_Uniform_Block :: struct {
-	stage:                 Shader_Stage,
-	size:                  u32,
-	hlsl_register_b_n:     u8,
-	msl_buffer_n:          u8,
-	wgsl_group0_binding_n: u8,
-	spirv_set0_binding_n:  u8,
-	layout:                Uniform_Layout,
-	glsl_uniforms:         [16]Glsl_Shader_Uniform,
+    stage : Shader_Stage,
+    size : u32,
+    hlsl_register_b_n : u8,
+    msl_buffer_n : u8,
+    wgsl_group0_binding_n : u8,
+    spirv_set0_binding_n : u8,
+    layout : Uniform_Layout,
+    glsl_uniforms : [16]Glsl_Shader_Uniform,
 }
 
 Shader_Texture_View :: struct {
-	stage:                 Shader_Stage,
-	image_type:            Image_Type,
-	sample_type:           Image_Sample_Type,
-	multisampled:          bool,
-	hlsl_register_t_n:     u8,
-	msl_texture_n:         u8,
-	wgsl_group1_binding_n: u8,
-	spirv_set1_binding_n:  u8,
+    stage : Shader_Stage,
+    image_type : Image_Type,
+    sample_type : Image_Sample_Type,
+    multisampled : bool,
+    hlsl_register_t_n : u8,
+    msl_texture_n : u8,
+    wgsl_group1_binding_n : u8,
+    spirv_set1_binding_n : u8,
 }
 
 Shader_Storage_Buffer_View :: struct {
-	stage:                 Shader_Stage,
-	readonly:              bool,
-	hlsl_register_t_n:     u8,
-	hlsl_register_u_n:     u8,
-	msl_buffer_n:          u8,
-	wgsl_group1_binding_n: u8,
-	spirv_set1_binding_n:  u8,
-	glsl_binding_n:        u8,
+    stage : Shader_Stage,
+    readonly : bool,
+    hlsl_register_t_n : u8,
+    hlsl_register_u_n : u8,
+    msl_buffer_n : u8,
+    wgsl_group1_binding_n : u8,
+    spirv_set1_binding_n : u8,
+    glsl_binding_n : u8,
 }
 
 Shader_Storage_Image_View :: struct {
-	stage:                 Shader_Stage,
-	image_type:            Image_Type,
-	access_format:         Pixel_Format,
-	writeonly:             bool,
-	hlsl_register_u_n:     u8,
-	msl_texture_n:         u8,
-	wgsl_group1_binding_n: u8,
-	spirv_set1_binding_n:  u8,
-	glsl_binding_n:        u8,
+    stage : Shader_Stage,
+    image_type : Image_Type,
+    access_format : Pixel_Format,
+    writeonly : bool,
+    hlsl_register_u_n : u8,
+    msl_texture_n : u8,
+    wgsl_group1_binding_n : u8,
+    spirv_set1_binding_n : u8,
+    glsl_binding_n : u8,
 }
 
 Shader_View :: struct {
-	texture:        Shader_Texture_View,
-	storage_buffer: Shader_Storage_Buffer_View,
-	storage_image:  Shader_Storage_Image_View,
+    texture : Shader_Texture_View,
+    storage_buffer : Shader_Storage_Buffer_View,
+    storage_image : Shader_Storage_Image_View,
 }
 
 Shader_Sampler :: struct {
-	stage:                 Shader_Stage,
-	sampler_type:          Sampler_Type,
-	hlsl_register_s_n:     u8,
-	msl_sampler_n:         u8,
-	wgsl_group1_binding_n: u8,
-	spirv_set1_binding_n:  u8,
+    stage : Shader_Stage,
+    sampler_type : Sampler_Type,
+    hlsl_register_s_n : u8,
+    msl_sampler_n : u8,
+    wgsl_group1_binding_n : u8,
+    spirv_set1_binding_n : u8,
 }
 
 Shader_Texture_Sampler_Pair :: struct {
-	stage:        Shader_Stage,
-	view_slot:    u8,
-	sampler_slot: u8,
-	glsl_name:    cstring,
+    stage : Shader_Stage,
+    view_slot : u8,
+    sampler_slot : u8,
+    glsl_name : cstring,
 }
 
 Mtl_Shader_Threads_Per_Threadgroup :: struct {
-	x: c.int,
-	y: c.int,
-	z: c.int,
+    x : c.int,
+    y : c.int,
+    z : c.int,
 }
 
 Shader_Desc :: struct {
-	_:                           u32,
-	vertex_func:                 Shader_Function,
-	fragment_func:               Shader_Function,
-	compute_func:                Shader_Function,
-	attrs:                       [16]Shader_Vertex_Attr,
-	uniform_blocks:              [8]Shader_Uniform_Block,
-	views:                       [32]Shader_View,
-	samplers:                    [12]Shader_Sampler,
-	texture_sampler_pairs:       [32]Shader_Texture_Sampler_Pair,
-	mtl_threads_per_threadgroup: Mtl_Shader_Threads_Per_Threadgroup,
-	label:                       cstring,
-	_:                           u32,
+    _ : u32,
+    vertex_func : Shader_Function,
+    fragment_func : Shader_Function,
+    compute_func : Shader_Function,
+    attrs : [16]Shader_Vertex_Attr,
+    uniform_blocks : [8]Shader_Uniform_Block,
+    views : [32]Shader_View,
+    samplers : [14]Shader_Sampler,
+    texture_sampler_pairs : [32]Shader_Texture_Sampler_Pair,
+    mtl_threads_per_threadgroup : Mtl_Shader_Threads_Per_Threadgroup,
+    label : cstring,
+    _ : u32,
 }
 
 /*
@@ -3981,81 +4964,81 @@ Shader_Desc :: struct {
     .label  0       (optional string label for trace hooks)
 */
 Vertex_Buffer_Layout_State :: struct {
-	stride:    c.int,
-	step_func: Vertex_Step,
-	step_rate: c.int,
+    stride : c.int,
+    step_func : Vertex_Step,
+    step_rate : c.int,
 }
 
 Vertex_Attr_State :: struct {
-	buffer_index: c.int,
-	offset:       c.int,
-	format:       Vertex_Format,
+    buffer_index : c.int,
+    offset : c.int,
+    format : Vertex_Format,
 }
 
 Vertex_Layout_State :: struct {
-	buffers: [8]Vertex_Buffer_Layout_State,
-	attrs:   [16]Vertex_Attr_State,
+    buffers : [8]Vertex_Buffer_Layout_State,
+    attrs : [16]Vertex_Attr_State,
 }
 
 Stencil_Face_State :: struct {
-	compare:       Compare_Func,
-	fail_op:       Stencil_Op,
-	depth_fail_op: Stencil_Op,
-	pass_op:       Stencil_Op,
+    compare : Compare_Func,
+    fail_op : Stencil_Op,
+    depth_fail_op : Stencil_Op,
+    pass_op : Stencil_Op,
 }
 
 Stencil_State :: struct {
-	enabled:    bool,
-	front:      Stencil_Face_State,
-	back:       Stencil_Face_State,
-	read_mask:  u8,
-	write_mask: u8,
-	ref:        u8,
+    enabled : bool,
+    front : Stencil_Face_State,
+    back : Stencil_Face_State,
+    read_mask : u8,
+    write_mask : u8,
+    ref : u8,
 }
 
 Depth_State :: struct {
-	pixel_format:     Pixel_Format,
-	compare:          Compare_Func,
-	write_enabled:    bool,
-	bias:             f32,
-	bias_slope_scale: f32,
-	bias_clamp:       f32,
+    pixel_format : Pixel_Format,
+    compare : Compare_Func,
+    write_enabled : bool,
+    bias : f32,
+    bias_slope_scale : f32,
+    bias_clamp : f32,
 }
 
 Blend_State :: struct {
-	enabled:          bool,
-	src_factor_rgb:   Blend_Factor,
-	dst_factor_rgb:   Blend_Factor,
-	op_rgb:           Blend_Op,
-	src_factor_alpha: Blend_Factor,
-	dst_factor_alpha: Blend_Factor,
-	op_alpha:         Blend_Op,
+    enabled : bool,
+    src_factor_rgb : Blend_Factor,
+    dst_factor_rgb : Blend_Factor,
+    op_rgb : Blend_Op,
+    src_factor_alpha : Blend_Factor,
+    dst_factor_alpha : Blend_Factor,
+    op_alpha : Blend_Op,
 }
 
 Color_Target_State :: struct {
-	pixel_format: Pixel_Format,
-	write_mask:   Color_Mask,
-	blend:        Blend_State,
+    pixel_format : Pixel_Format,
+    write_mask : Color_Mask,
+    blend : Blend_State,
 }
 
 Pipeline_Desc :: struct {
-	_:                         u32,
-	compute:                   bool,
-	shader:                    Shader,
-	layout:                    Vertex_Layout_State,
-	depth:                     Depth_State,
-	stencil:                   Stencil_State,
-	color_count:               c.int,
-	colors:                    [8]Color_Target_State,
-	primitive_type:            Primitive_Type,
-	index_type:                Index_Type,
-	cull_mode:                 Cull_Mode,
-	face_winding:              Face_Winding,
-	sample_count:              c.int,
-	blend_color:               Color,
-	alpha_to_coverage_enabled: bool,
-	label:                     cstring,
-	_:                         u32,
+    _ : u32,
+    compute : bool,
+    shader : Shader,
+    layout : Vertex_Layout_State,
+    depth : Depth_State,
+    stencil : Stencil_State,
+    color_count : c.int,
+    colors : [8]Color_Target_State,
+    primitive_type : Primitive_Type,
+    index_type : Index_Type,
+    cull_mode : Cull_Mode,
+    face_winding : Face_Winding,
+    sample_count : c.int,
+    blend_color : Color,
+    alpha_to_coverage_enabled : bool,
+    label : cstring,
+    _ : u32,
 }
 
 /*
@@ -4112,37 +5095,90 @@ Pipeline_Desc :: struct {
         .slice          selects the slice to render into
 */
 Buffer_View_Desc :: struct {
-	buffer: Buffer,
-	offset: c.int,
+    buffer : Buffer,
+    offset : c.int,
 }
 
 Image_View_Desc :: struct {
-	image:     Image,
-	mip_level: c.int,
-	slice:     c.int,
+    image : Image,
+    mip_level : c.int,
+    slice : c.int,
 }
 
 Texture_View_Range :: struct {
-	base:  c.int,
-	count: c.int,
+    base : c.int,
+    count : c.int,
 }
 
 Texture_View_Desc :: struct {
-	image:      Image,
-	mip_levels: Texture_View_Range,
-	slices:     Texture_View_Range,
+    image : Image,
+    mip_levels : Texture_View_Range,
+    slices : Texture_View_Range,
 }
 
 View_Desc :: struct {
-	_:                        u32,
-	texture:                  Texture_View_Desc,
-	storage_buffer:           Buffer_View_Desc,
-	storage_image:            Image_View_Desc,
-	color_attachment:         Image_View_Desc,
-	resolve_attachment:       Image_View_Desc,
-	depth_stencil_attachment: Image_View_Desc,
-	label:                    cstring,
-	_:                        u32,
+    _ : u32,
+    texture : Texture_View_Desc,
+    storage_buffer : Buffer_View_Desc,
+    storage_image : Image_View_Desc,
+    color_attachment : Image_View_Desc,
+    resolve_attachment : Image_View_Desc,
+    depth_stencil_attachment : Image_View_Desc,
+    label : cstring,
+    _ : u32,
+}
+
+/*
+    sg_draw_indirect_args
+    sg_draw_indirect_indexed_args
+    sg_dispatch_indirect_args
+
+    These are reference structs which define the layout of
+    indirect draw and dispatch arguments in indirect buffers. The
+    struct members have the same meaning as the same-named arguments
+    of sg_draw_ex() and sg_dispatch():
+
+    sg_draw_indirect_args: for non-indexed draws (16 bytes)
+        .num_elements:  number of vertices
+        .num_instances: number of instances
+        .base_element:  first vertex
+        .base_instance: first instance
+
+    sg_draw_indirect_indexed_args: for indexed draws (20 bytes)
+        .num_elements:  number of indices
+        .num_instances: number of instances
+        .base_element:  first index in the index buffer
+        .base_vertex:   signed value added to each index
+        .base_instance: first instance
+
+    sg_dispatch_indirect_args: for dispatches (12 bytes)
+        .num_groups_x/y/z: number of workgroups
+
+    The pipeline's index type selects the indexed or non-indexed
+    draw layout.
+
+    For details and caveats of indirect draw and dispatch
+    see the documentation section `ON INDIRECT DRAW AND DISPATCH`!
+*/
+Draw_Indirect_Args :: struct {
+    num_elements : u32,
+    num_instances : u32,
+    base_element : u32,
+    base_instance : u32,
+}
+
+Draw_Indirect_Indexed_Args :: struct {
+    num_elements : u32,
+    num_instances : u32,
+    base_element : u32,
+    base_vertex : i32,
+    base_instance : u32,
+}
+
+Dispatch_Indirect_Args :: struct {
+    num_groups_x : u32,
+    num_groups_y : u32,
+    num_groups_z : u32,
 }
 
 /*
@@ -4169,42 +5205,37 @@ View_Desc :: struct {
     sg_query_view_info()
 */
 Slot_Info :: struct {
-	state:        Resource_State,
-	res_id:       u32,
-	uninit_count: u32,
+    state : Resource_State,
+    res_id : u32,
+    uninit_count : u32,
 }
 
 Buffer_Info :: struct {
-	slot:               Slot_Info,
-	update_frame_index: u32,
-	append_frame_index: u32,
-	append_pos:         c.int,
-	append_overflow:    bool,
-	num_slots:          c.int,
-	active_slot:        c.int,
+    slot : Slot_Info,
+    num_slots : c.int,
+    active_slot : c.int,
 }
 
 Image_Info :: struct {
-	slot:            Slot_Info,
-	upd_frame_index: u32,
-	num_slots:       c.int,
-	active_slot:     c.int,
+    slot : Slot_Info,
+    num_slots : c.int,
+    active_slot : c.int,
 }
 
 Sampler_Info :: struct {
-	slot: Slot_Info,
+    slot : Slot_Info,
 }
 
 Shader_Info :: struct {
-	slot: Slot_Info,
+    slot : Slot_Info,
 }
 
 Pipeline_Info :: struct {
-	slot: Slot_Info,
+    slot : Slot_Info,
 }
 
 View_Info :: struct {
-	slot: Slot_Info,
+    slot : Slot_Info,
 }
 
 /*
@@ -4214,689 +5245,911 @@ View_Info :: struct {
     obtained via sg_query_stats().
 */
 Frame_Stats_Gl :: struct {
-	num_bind_buffer:                 u32,
-	num_active_texture:              u32,
-	num_bind_texture:                u32,
-	num_bind_sampler:                u32,
-	num_bind_image_texture:          u32,
-	num_use_program:                 u32,
-	num_render_state:                u32,
-	num_vertex_attrib_pointer:       u32,
-	num_vertex_attrib_divisor:       u32,
-	num_enable_vertex_attrib_array:  u32,
-	num_disable_vertex_attrib_array: u32,
-	num_uniform:                     u32,
-	num_memory_barriers:             u32,
+    num_bind_buffer : u32,
+    num_active_texture : u32,
+    num_bind_texture : u32,
+    num_bind_sampler : u32,
+    num_bind_image_texture : u32,
+    num_use_program : u32,
+    num_render_state : u32,
+    num_vertex_attrib_pointer : u32,
+    num_vertex_attrib_divisor : u32,
+    num_enable_vertex_attrib_array : u32,
+    num_disable_vertex_attrib_array : u32,
+    num_uniform : u32,
+    num_memory_barriers : u32,
 }
 
 Frame_Stats_D3d11_Pass :: struct {
-	num_om_set_render_targets:    u32,
-	num_clear_render_target_view: u32,
-	num_clear_depth_stencil_view: u32,
-	num_resolve_subresource:      u32,
+    num_om_set_render_targets : u32,
+    num_clear_render_target_view : u32,
+    num_clear_depth_stencil_view : u32,
+    num_resolve_subresource : u32,
 }
 
 Frame_Stats_D3d11_Pipeline :: struct {
-	num_rs_set_state:               u32,
-	num_om_set_depth_stencil_state: u32,
-	num_om_set_blend_state:         u32,
-	num_ia_set_primitive_topology:  u32,
-	num_ia_set_input_layout:        u32,
-	num_vs_set_shader:              u32,
-	num_vs_set_constant_buffers:    u32,
-	num_ps_set_shader:              u32,
-	num_ps_set_constant_buffers:    u32,
-	num_cs_set_shader:              u32,
-	num_cs_set_constant_buffers:    u32,
+    num_rs_set_state : u32,
+    num_om_set_depth_stencil_state : u32,
+    num_om_set_blend_state : u32,
+    num_ia_set_primitive_topology : u32,
+    num_ia_set_input_layout : u32,
+    num_vs_set_shader : u32,
+    num_vs_set_constant_buffers : u32,
+    num_ps_set_shader : u32,
+    num_ps_set_constant_buffers : u32,
+    num_cs_set_shader : u32,
+    num_cs_set_constant_buffers : u32,
 }
 
 Frame_Stats_D3d11_Bindings :: struct {
-	num_ia_set_vertex_buffers:         u32,
-	num_ia_set_index_buffer:           u32,
-	num_vs_set_shader_resources:       u32,
-	num_vs_set_samplers:               u32,
-	num_ps_set_shader_resources:       u32,
-	num_ps_set_samplers:               u32,
-	num_cs_set_shader_resources:       u32,
-	num_cs_set_samplers:               u32,
-	num_cs_set_unordered_access_views: u32,
-}
-
-Frame_Stats_D3d11_Uniforms :: struct {
-	num_update_subresource: u32,
+    num_ia_set_vertex_buffers : u32,
+    num_ia_set_index_buffer : u32,
+    num_vs_set_shader_resources : u32,
+    num_vs_set_samplers : u32,
+    num_ps_set_shader_resources : u32,
+    num_ps_set_samplers : u32,
+    num_cs_set_shader_resources : u32,
+    num_cs_set_samplers : u32,
+    num_cs_set_unordered_access_views : u32,
+    num_om_set_rts_and_uavs : u32,
 }
 
 Frame_Stats_D3d11_Draw :: struct {
-	num_draw_indexed_instanced: u32,
-	num_draw_indexed:           u32,
-	num_draw_instanced:         u32,
-	num_draw:                   u32,
+    num_draw_indexed_instanced : u32,
+    num_draw_indexed : u32,
+    num_draw_instanced : u32,
+    num_draw : u32,
+    num_draw_indexed_instanced_indirect : u32,
+    num_draw_instanced_indirect : u32,
+}
+
+Frame_Stats_D3d11_Dispatch :: struct {
+    num_dispatch : u32,
+    num_dispatch_indirect : u32,
 }
 
 Frame_Stats_D3d11 :: struct {
-	pass:      Frame_Stats_D3d11_Pass,
-	pipeline:  Frame_Stats_D3d11_Pipeline,
-	bindings:  Frame_Stats_D3d11_Bindings,
-	uniforms:  Frame_Stats_D3d11_Uniforms,
-	draw:      Frame_Stats_D3d11_Draw,
-	num_map:   u32,
-	num_unmap: u32,
+    pass : Frame_Stats_D3d11_Pass,
+    pipeline : Frame_Stats_D3d11_Pipeline,
+    bindings : Frame_Stats_D3d11_Bindings,
+    draw : Frame_Stats_D3d11_Draw,
+    dispatch : Frame_Stats_D3d11_Dispatch,
+    num_update_subresource : u32,
+    num_copy_subresource_region : u32,
+    num_map : u32,
+    num_unmap : u32,
 }
 
 Frame_Stats_Metal_Idpool :: struct {
-	num_added:             u32,
-	num_released:          u32,
-	num_garbage_collected: u32,
+    num_added : u32,
+    num_released : u32,
+    num_garbage_collected : u32,
 }
 
 Frame_Stats_Metal_Pipeline :: struct {
-	num_set_blend_color:             u32,
-	num_set_cull_mode:               u32,
-	num_set_front_facing_winding:    u32,
-	num_set_stencil_reference_value: u32,
-	num_set_depth_bias:              u32,
-	num_set_render_pipeline_state:   u32,
-	num_set_depth_stencil_state:     u32,
+    num_set_blend_color : u32,
+    num_set_cull_mode : u32,
+    num_set_front_facing_winding : u32,
+    num_set_stencil_reference_value : u32,
+    num_set_depth_bias : u32,
+    num_set_render_pipeline_state : u32,
+    num_set_depth_stencil_state : u32,
 }
 
 Frame_Stats_Metal_Bindings :: struct {
-	num_set_vertex_buffer:                     u32,
-	num_set_vertex_buffer_offset:              u32,
-	num_skip_redundant_vertex_buffer:          u32,
-	num_set_vertex_texture:                    u32,
-	num_skip_redundant_vertex_texture:         u32,
-	num_set_vertex_sampler_state:              u32,
-	num_skip_redundant_vertex_sampler_state:   u32,
-	num_set_fragment_buffer:                   u32,
-	num_set_fragment_buffer_offset:            u32,
-	num_skip_redundant_fragment_buffer:        u32,
-	num_set_fragment_texture:                  u32,
-	num_skip_redundant_fragment_texture:       u32,
-	num_set_fragment_sampler_state:            u32,
-	num_skip_redundant_fragment_sampler_state: u32,
-	num_set_compute_buffer:                    u32,
-	num_set_compute_buffer_offset:             u32,
-	num_skip_redundant_compute_buffer:         u32,
-	num_set_compute_texture:                   u32,
-	num_skip_redundant_compute_texture:        u32,
-	num_set_compute_sampler_state:             u32,
-	num_skip_redundant_compute_sampler_state:  u32,
+    num_set_vertex_buffer : u32,
+    num_set_vertex_buffer_offset : u32,
+    num_skip_redundant_vertex_buffer : u32,
+    num_set_vertex_texture : u32,
+    num_skip_redundant_vertex_texture : u32,
+    num_set_vertex_sampler_state : u32,
+    num_skip_redundant_vertex_sampler_state : u32,
+    num_set_fragment_buffer : u32,
+    num_set_fragment_buffer_offset : u32,
+    num_skip_redundant_fragment_buffer : u32,
+    num_set_fragment_texture : u32,
+    num_skip_redundant_fragment_texture : u32,
+    num_set_fragment_sampler_state : u32,
+    num_skip_redundant_fragment_sampler_state : u32,
+    num_set_compute_buffer : u32,
+    num_set_compute_buffer_offset : u32,
+    num_skip_redundant_compute_buffer : u32,
+    num_set_compute_texture : u32,
+    num_skip_redundant_compute_texture : u32,
+    num_set_compute_sampler_state : u32,
+    num_skip_redundant_compute_sampler_state : u32,
 }
 
 Frame_Stats_Metal_Uniforms :: struct {
-	num_set_vertex_buffer_offset:   u32,
-	num_set_fragment_buffer_offset: u32,
-	num_set_compute_buffer_offset:  u32,
+    num_set_vertex_buffer_offset : u32,
+    num_set_fragment_buffer_offset : u32,
+    num_set_compute_buffer_offset : u32,
 }
 
 Frame_Stats_Metal :: struct {
-	idpool:   Frame_Stats_Metal_Idpool,
-	pipeline: Frame_Stats_Metal_Pipeline,
-	bindings: Frame_Stats_Metal_Bindings,
-	uniforms: Frame_Stats_Metal_Uniforms,
+    idpool : Frame_Stats_Metal_Idpool,
+    pipeline : Frame_Stats_Metal_Pipeline,
+    bindings : Frame_Stats_Metal_Bindings,
+    uniforms : Frame_Stats_Metal_Uniforms,
 }
 
 Frame_Stats_Wgpu_Uniforms :: struct {
-	num_set_bindgroup: u32,
-	size_write_buffer: u32,
+    num_set_bindgroup : u32,
+    size_write_buffer : u32,
 }
 
 Frame_Stats_Wgpu_Bindings :: struct {
-	num_set_vertex_buffer:                    u32,
-	num_skip_redundant_vertex_buffer:         u32,
-	num_set_index_buffer:                     u32,
-	num_skip_redundant_index_buffer:          u32,
-	num_create_bindgroup:                     u32,
-	num_discard_bindgroup:                    u32,
-	num_set_bindgroup:                        u32,
-	num_skip_redundant_bindgroup:             u32,
-	num_bindgroup_cache_hits:                 u32,
-	num_bindgroup_cache_misses:               u32,
-	num_bindgroup_cache_collisions:           u32,
-	num_bindgroup_cache_invalidates:          u32,
-	num_bindgroup_cache_hash_vs_key_mismatch: u32,
+    num_set_vertex_buffer : u32,
+    num_skip_redundant_vertex_buffer : u32,
+    num_set_index_buffer : u32,
+    num_skip_redundant_index_buffer : u32,
+    num_create_bindgroup : u32,
+    num_discard_bindgroup : u32,
+    num_set_bindgroup : u32,
+    num_skip_redundant_bindgroup : u32,
+    num_bindgroup_cache_hits : u32,
+    num_bindgroup_cache_misses : u32,
+    num_bindgroup_cache_collisions : u32,
+    num_bindgroup_cache_invalidates : u32,
+    num_bindgroup_cache_hash_vs_key_mismatch : u32,
 }
 
 Frame_Stats_Wgpu :: struct {
-	uniforms: Frame_Stats_Wgpu_Uniforms,
-	bindings: Frame_Stats_Wgpu_Bindings,
+    uniforms : Frame_Stats_Wgpu_Uniforms,
+    bindings : Frame_Stats_Wgpu_Bindings,
 }
 
 Frame_Stats_Vk :: struct {
-	num_cmd_pipeline_barrier:              u32,
-	num_allocate_memory:                   u32,
-	num_free_memory:                       u32,
-	size_allocate_memory:                  u32,
-	num_delete_queue_added:                u32,
-	num_delete_queue_collected:            u32,
-	num_cmd_copy_buffer:                   u32,
-	num_cmd_copy_buffer_to_image:          u32,
-	num_cmd_set_descriptor_buffer_offsets: u32,
-	size_descriptor_buffer_writes:         u32,
+    num_cmd_pipeline_barrier : u32,
+    num_allocate_memory : u32,
+    num_free_memory : u32,
+    size_allocate_memory : u32,
+    num_delete_queue_added : u32,
+    num_delete_queue_collected : u32,
+    num_cmd_copy_buffer : u32,
+    num_cmd_copy_buffer_to_image : u32,
+    num_cmd_copy_image : u32,
+    num_cmd_set_descriptor_buffer_offsets : u32,
+    size_descriptor_buffer_writes : u32,
 }
 
 Frame_Resource_Stats :: struct {
-	allocated:   u32,
-	deallocated: u32,
-	inited:      u32,
-	uninited:    u32,
+    allocated : u32,
+    deallocated : u32,
+    inited : u32,
+    uninited : u32,
 }
 
 Total_Resource_Stats :: struct {
-	alive:       u32,
-	free:        u32,
-	allocated:   u32,
-	deallocated: u32,
-	inited:      u32,
-	uninited:    u32,
+    alive : u32,
+    free : u32,
+    allocated : u32,
+    deallocated : u32,
+    inited : u32,
+    uninited : u32,
 }
 
 Total_Stats :: struct {
-	buffers:   Total_Resource_Stats,
-	images:    Total_Resource_Stats,
-	samplers:  Total_Resource_Stats,
-	views:     Total_Resource_Stats,
-	shaders:   Total_Resource_Stats,
-	pipelines: Total_Resource_Stats,
+    buffers : Total_Resource_Stats,
+    images : Total_Resource_Stats,
+    samplers : Total_Resource_Stats,
+    views : Total_Resource_Stats,
+    shaders : Total_Resource_Stats,
+    pipelines : Total_Resource_Stats,
 }
 
 Frame_Stats :: struct {
-	frame_index:            u32,
-	num_passes:             u32,
-	num_apply_viewport:     u32,
-	num_apply_scissor_rect: u32,
-	num_apply_pipeline:     u32,
-	num_apply_bindings:     u32,
-	num_apply_uniforms:     u32,
-	num_draw:               u32,
-	num_draw_ex:            u32,
-	num_dispatch:           u32,
-	num_update_buffer:      u32,
-	num_append_buffer:      u32,
-	num_update_image:       u32,
-	size_apply_uniforms:    u32,
-	size_update_buffer:     u32,
-	size_append_buffer:     u32,
-	size_update_image:      u32,
-	buffers:                Frame_Resource_Stats,
-	images:                 Frame_Resource_Stats,
-	samplers:               Frame_Resource_Stats,
-	views:                  Frame_Resource_Stats,
-	shaders:                Frame_Resource_Stats,
-	pipelines:              Frame_Resource_Stats,
-	gl:                     Frame_Stats_Gl,
-	d3d11:                  Frame_Stats_D3d11,
-	metal:                  Frame_Stats_Metal,
-	wgpu:                   Frame_Stats_Wgpu,
-	vk:                     Frame_Stats_Vk,
+    frame_index : u32,
+    num_passes : u32,
+    num_apply_viewport : u32,
+    num_apply_scissor_rect : u32,
+    num_apply_pipeline : u32,
+    num_apply_bindings : u32,
+    num_apply_uniforms : u32,
+    num_draw : u32,
+    num_draw_ex : u32,
+    num_draw_indirect : u32,
+    num_dispatch : u32,
+    num_dispatch_indirect : u32,
+    num_write_buffer_transient : u32,
+    num_write_image_transient : u32,
+    num_write_buffer_unsealed : u32,
+    num_write_image_unsealed : u32,
+    num_seal_buffer : u32,
+    num_seal_image : u32,
+    num_copy_buffer_to_buffer : u32,
+    num_copy_buffer_to_image : u32,
+    num_copy_image_to_image : u32,
+    size_apply_uniforms : u32,
+    size_copy_buffer_to_buffer : u32,
+    size_copy_buffer_to_image : u32,
+    size_copy_image_to_image : u32,
+    buffers : Frame_Resource_Stats,
+    images : Frame_Resource_Stats,
+    samplers : Frame_Resource_Stats,
+    views : Frame_Resource_Stats,
+    shaders : Frame_Resource_Stats,
+    pipelines : Frame_Resource_Stats,
+    gl : Frame_Stats_Gl,
+    d3d11 : Frame_Stats_D3d11,
+    metal : Frame_Stats_Metal,
+    wgpu : Frame_Stats_Wgpu,
+    vk : Frame_Stats_Vk,
 }
 
 Stats :: struct {
-	prev_frame: Frame_Stats,
-	cur_frame:  Frame_Stats,
-	total:      Total_Stats,
+    prev_frame : Frame_Stats,
+    cur_frame : Frame_Stats,
+    total : Total_Stats,
 }
 
 Log_Item :: enum i32 {
-	OK,
-	MALLOC_FAILED,
-	GL_TEXTURE_FORMAT_NOT_SUPPORTED,
-	GL_3D_TEXTURES_NOT_SUPPORTED,
-	GL_ARRAY_TEXTURES_NOT_SUPPORTED,
-	GL_STORAGEBUFFER_GLSL_BINDING_OUT_OF_RANGE,
-	GL_STORAGEIMAGE_GLSL_BINDING_OUT_OF_RANGE,
-	GL_SHADER_COMPILATION_FAILED,
-	GL_SHADER_LINKING_FAILED,
-	GL_VERTEX_ATTRIBUTE_NOT_FOUND_IN_SHADER,
-	GL_UNIFORMBLOCK_NAME_NOT_FOUND_IN_SHADER,
-	GL_IMAGE_SAMPLER_NAME_NOT_FOUND_IN_SHADER,
-	GL_FRAMEBUFFER_STATUS_UNDEFINED,
-	GL_FRAMEBUFFER_STATUS_INCOMPLETE_ATTACHMENT,
-	GL_FRAMEBUFFER_STATUS_INCOMPLETE_MISSING_ATTACHMENT,
-	GL_FRAMEBUFFER_STATUS_UNSUPPORTED,
-	GL_FRAMEBUFFER_STATUS_INCOMPLETE_MULTISAMPLE,
-	GL_FRAMEBUFFER_STATUS_UNKNOWN,
-	D3D11_FEATURE_LEVEL_0_DETECTED,
-	D3D11_CREATE_BUFFER_FAILED,
-	D3D11_CREATE_BUFFER_SRV_FAILED,
-	D3D11_CREATE_BUFFER_UAV_FAILED,
-	D3D11_CREATE_DEPTH_TEXTURE_UNSUPPORTED_PIXEL_FORMAT,
-	D3D11_CREATE_DEPTH_TEXTURE_FAILED,
-	D3D11_CREATE_2D_TEXTURE_UNSUPPORTED_PIXEL_FORMAT,
-	D3D11_CREATE_2D_TEXTURE_FAILED,
-	D3D11_CREATE_2D_SRV_FAILED,
-	D3D11_CREATE_3D_TEXTURE_UNSUPPORTED_PIXEL_FORMAT,
-	D3D11_CREATE_3D_TEXTURE_FAILED,
-	D3D11_CREATE_3D_SRV_FAILED,
-	D3D11_CREATE_MSAA_TEXTURE_FAILED,
-	D3D11_CREATE_SAMPLER_STATE_FAILED,
-	D3D11_UNIFORMBLOCK_HLSL_REGISTER_B_OUT_OF_RANGE,
-	D3D11_STORAGEBUFFER_HLSL_REGISTER_T_OUT_OF_RANGE,
-	D3D11_STORAGEBUFFER_HLSL_REGISTER_U_OUT_OF_RANGE,
-	D3D11_IMAGE_HLSL_REGISTER_T_OUT_OF_RANGE,
-	D3D11_STORAGEIMAGE_HLSL_REGISTER_U_OUT_OF_RANGE,
-	D3D11_SAMPLER_HLSL_REGISTER_S_OUT_OF_RANGE,
-	D3D11_LOAD_D3DCOMPILER_47_DLL_FAILED,
-	D3D11_SHADER_COMPILATION_FAILED,
-	D3D11_SHADER_COMPILATION_OUTPUT,
-	D3D11_CREATE_CONSTANT_BUFFER_FAILED,
-	D3D11_CREATE_INPUT_LAYOUT_FAILED,
-	D3D11_CREATE_RASTERIZER_STATE_FAILED,
-	D3D11_CREATE_DEPTH_STENCIL_STATE_FAILED,
-	D3D11_CREATE_BLEND_STATE_FAILED,
-	D3D11_CREATE_RTV_FAILED,
-	D3D11_CREATE_DSV_FAILED,
-	D3D11_CREATE_UAV_FAILED,
-	D3D11_MAP_FOR_UPDATE_BUFFER_FAILED,
-	D3D11_MAP_FOR_APPEND_BUFFER_FAILED,
-	D3D11_MAP_FOR_UPDATE_IMAGE_FAILED,
-	METAL_CREATE_BUFFER_FAILED,
-	METAL_TEXTURE_FORMAT_NOT_SUPPORTED,
-	METAL_CREATE_TEXTURE_FAILED,
-	METAL_CREATE_SAMPLER_FAILED,
-	METAL_SHADER_COMPILATION_FAILED,
-	METAL_SHADER_CREATION_FAILED,
-	METAL_SHADER_COMPILATION_OUTPUT,
-	METAL_SHADER_ENTRY_NOT_FOUND,
-	METAL_UNIFORMBLOCK_MSL_BUFFER_SLOT_OUT_OF_RANGE,
-	METAL_STORAGEBUFFER_MSL_BUFFER_SLOT_OUT_OF_RANGE,
-	METAL_STORAGEIMAGE_MSL_TEXTURE_SLOT_OUT_OF_RANGE,
-	METAL_IMAGE_MSL_TEXTURE_SLOT_OUT_OF_RANGE,
-	METAL_SAMPLER_MSL_SAMPLER_SLOT_OUT_OF_RANGE,
-	METAL_CREATE_CPS_FAILED,
-	METAL_CREATE_CPS_OUTPUT,
-	METAL_CREATE_RPS_FAILED,
-	METAL_CREATE_RPS_OUTPUT,
-	METAL_CREATE_DSS_FAILED,
-	WGPU_BINDGROUPS_POOL_EXHAUSTED,
-	WGPU_BINDGROUPSCACHE_SIZE_GREATER_ONE,
-	WGPU_BINDGROUPSCACHE_SIZE_POW2,
-	WGPU_CREATEBINDGROUP_FAILED,
-	WGPU_CREATE_BUFFER_FAILED,
-	WGPU_CREATE_TEXTURE_FAILED,
-	WGPU_CREATE_TEXTURE_VIEW_FAILED,
-	WGPU_CREATE_SAMPLER_FAILED,
-	WGPU_CREATE_SHADER_MODULE_FAILED,
-	WGPU_SHADER_CREATE_BINDGROUP_LAYOUT_FAILED,
-	WGPU_UNIFORMBLOCK_WGSL_GROUP0_BINDING_OUT_OF_RANGE,
-	WGPU_TEXTURE_WGSL_GROUP1_BINDING_OUT_OF_RANGE,
-	WGPU_STORAGEBUFFER_WGSL_GROUP1_BINDING_OUT_OF_RANGE,
-	WGPU_STORAGEIMAGE_WGSL_GROUP1_BINDING_OUT_OF_RANGE,
-	WGPU_SAMPLER_WGSL_GROUP1_BINDING_OUT_OF_RANGE,
-	WGPU_CREATE_PIPELINE_LAYOUT_FAILED,
-	WGPU_CREATE_RENDER_PIPELINE_FAILED,
-	WGPU_CREATE_COMPUTE_PIPELINE_FAILED,
-	VULKAN_REQUIRED_EXTENSION_FUNCTION_MISSING,
-	VULKAN_ALLOC_DEVICE_MEMORY_NO_SUITABLE_MEMORY_TYPE,
-	VULKAN_ALLOCATE_MEMORY_FAILED,
-	VULKAN_ALLOC_BUFFER_DEVICE_MEMORY_FAILED,
-	VULKAN_ALLOC_IMAGE_DEVICE_MEMORY_FAILED,
-	VULKAN_DELETE_QUEUE_EXHAUSTED,
-	VULKAN_STAGING_CREATE_BUFFER_FAILED,
-	VULKAN_STAGING_ALLOCATE_MEMORY_FAILED,
-	VULKAN_STAGING_BIND_BUFFER_MEMORY_FAILED,
-	VULKAN_STAGING_STREAM_BUFFER_OVERFLOW,
-	VULKAN_CREATE_SHARED_BUFFER_FAILED,
-	VULKAN_ALLOCATE_SHARED_BUFFER_MEMORY_FAILED,
-	VULKAN_BIND_SHARED_BUFFER_MEMORY_FAILED,
-	VULKAN_MAP_SHARED_BUFFER_MEMORY_FAILED,
-	VULKAN_CREATE_BUFFER_FAILED,
-	VULKAN_BIND_BUFFER_MEMORY_FAILED,
-	VULKAN_CREATE_IMAGE_FAILED,
-	VULKAN_BIND_IMAGE_MEMORY_FAILED,
-	VULKAN_CREATE_SHADER_MODULE_FAILED,
-	VULKAN_UNIFORMBLOCK_SPIRV_SET0_BINDING_OUT_OF_RANGE,
-	VULKAN_TEXTURE_SPIRV_SET1_BINDING_OUT_OF_RANGE,
-	VULKAN_STORAGEBUFFER_SPIRV_SET1_BINDING_OUT_OF_RANGE,
-	VULKAN_STORAGEIMAGE_SPIRV_SET1_BINDING_OUT_OF_RANGE,
-	VULKAN_SAMPLER_SPIRV_SET1_BINDING_OUT_OF_RANGE,
-	VULKAN_CREATE_DESCRIPTOR_SET_LAYOUT_FAILED,
-	VULKAN_CREATE_PIPELINE_LAYOUT_FAILED,
-	VULKAN_CREATE_GRAPHICS_PIPELINE_FAILED,
-	VULKAN_CREATE_COMPUTE_PIPELINE_FAILED,
-	VULKAN_CREATE_IMAGE_VIEW_FAILED,
-	VULKAN_VIEW_MAX_DESCRIPTOR_SIZE,
-	VULKAN_CREATE_SAMPLER_FAILED,
-	VULKAN_SAMPLER_MAX_DESCRIPTOR_SIZE,
-	VULKAN_WAIT_FOR_FENCE_FAILED,
-	VULKAN_UNIFORM_BUFFER_OVERFLOW,
-	VULKAN_DESCRIPTOR_BUFFER_OVERFLOW,
-	IDENTICAL_COMMIT_LISTENER,
-	COMMIT_LISTENER_ARRAY_FULL,
-	TRACE_HOOKS_NOT_ENABLED,
-	DEALLOC_BUFFER_INVALID_STATE,
-	DEALLOC_IMAGE_INVALID_STATE,
-	DEALLOC_SAMPLER_INVALID_STATE,
-	DEALLOC_SHADER_INVALID_STATE,
-	DEALLOC_PIPELINE_INVALID_STATE,
-	DEALLOC_VIEW_INVALID_STATE,
-	INIT_BUFFER_INVALID_STATE,
-	INIT_IMAGE_INVALID_STATE,
-	INIT_SAMPLER_INVALID_STATE,
-	INIT_SHADER_INVALID_STATE,
-	INIT_PIPELINE_INVALID_STATE,
-	INIT_VIEW_INVALID_STATE,
-	UNINIT_BUFFER_INVALID_STATE,
-	UNINIT_IMAGE_INVALID_STATE,
-	UNINIT_SAMPLER_INVALID_STATE,
-	UNINIT_SHADER_INVALID_STATE,
-	UNINIT_PIPELINE_INVALID_STATE,
-	UNINIT_VIEW_INVALID_STATE,
-	FAIL_BUFFER_INVALID_STATE,
-	FAIL_IMAGE_INVALID_STATE,
-	FAIL_SAMPLER_INVALID_STATE,
-	FAIL_SHADER_INVALID_STATE,
-	FAIL_PIPELINE_INVALID_STATE,
-	FAIL_VIEW_INVALID_STATE,
-	BUFFER_POOL_EXHAUSTED,
-	IMAGE_POOL_EXHAUSTED,
-	SAMPLER_POOL_EXHAUSTED,
-	SHADER_POOL_EXHAUSTED,
-	PIPELINE_POOL_EXHAUSTED,
-	VIEW_POOL_EXHAUSTED,
-	BEGINPASS_TOO_MANY_COLOR_ATTACHMENTS,
-	BEGINPASS_TOO_MANY_RESOLVE_ATTACHMENTS,
-	BEGINPASS_ATTACHMENTS_ALIVE,
-	DRAW_WITHOUT_BINDINGS,
-	SHADERDESC_TOO_MANY_VERTEXSTAGE_TEXTURES,
-	SHADERDESC_TOO_MANY_FRAGMENTSTAGE_TEXTURES,
-	SHADERDESC_TOO_MANY_COMPUTESTAGE_TEXTURES,
-	SHADERDESC_TOO_MANY_VERTEXSTAGE_STORAGEBUFFERS,
-	SHADERDESC_TOO_MANY_FRAGMENTSTAGE_STORAGEBUFFERS,
-	SHADERDESC_TOO_MANY_COMPUTESTAGE_STORAGEBUFFERS,
-	SHADERDESC_TOO_MANY_VERTEXSTAGE_STORAGEIMAGES,
-	SHADERDESC_TOO_MANY_FRAGMENTSTAGE_STORAGEIMAGES,
-	SHADERDESC_TOO_MANY_COMPUTESTAGE_STORAGEIMAGES,
-	SHADERDESC_TOO_MANY_VERTEXSTAGE_TEXTURESAMPLERPAIRS,
-	SHADERDESC_TOO_MANY_FRAGMENTSTAGE_TEXTURESAMPLERPAIRS,
-	SHADERDESC_TOO_MANY_COMPUTESTAGE_TEXTURESAMPLERPAIRS,
-	VALIDATE_BUFFERDESC_CANARY,
-	VALIDATE_BUFFERDESC_IMMUTABLE_DYNAMIC_STREAM,
-	VALIDATE_BUFFERDESC_SEPARATE_BUFFER_TYPES,
-	VALIDATE_BUFFERDESC_EXPECT_NONZERO_SIZE,
-	VALIDATE_BUFFERDESC_EXPECT_MATCHING_DATA_SIZE,
-	VALIDATE_BUFFERDESC_EXPECT_ZERO_DATA_SIZE,
-	VALIDATE_BUFFERDESC_EXPECT_NO_DATA,
-	VALIDATE_BUFFERDESC_EXPECT_DATA,
-	VALIDATE_BUFFERDESC_STORAGEBUFFER_SUPPORTED,
-	VALIDATE_BUFFERDESC_STORAGEBUFFER_SIZE_MULTIPLE_4,
-	VALIDATE_IMAGEDATA_NODATA,
-	VALIDATE_IMAGEDATA_DATA_SIZE,
-	VALIDATE_IMAGEDESC_CANARY,
-	VALIDATE_IMAGEDESC_IMMUTABLE_DYNAMIC_STREAM,
-	VALIDATE_IMAGEDESC_IMAGETYPE_2D_NUMSLICES,
-	VALIDATE_IMAGEDESC_IMAGETYPE_CUBE_NUMSLICES,
-	VALIDATE_IMAGEDESC_IMAGETYPE_ARRAY_NUMSLICES,
-	VALIDATE_IMAGEDESC_IMAGETYPE_3D_NUMSLICES,
-	VALIDATE_IMAGEDESC_NUMSLICES,
-	VALIDATE_IMAGEDESC_WIDTH,
-	VALIDATE_IMAGEDESC_HEIGHT,
-	VALIDATE_IMAGEDESC_NONRT_PIXELFORMAT,
-	VALIDATE_IMAGEDESC_MSAA_BUT_NO_ATTACHMENT,
-	VALIDATE_IMAGEDESC_DEPTH_3D_IMAGE,
-	VALIDATE_IMAGEDESC_ATTACHMENT_EXPECT_IMMUTABLE,
-	VALIDATE_IMAGEDESC_ATTACHMENT_EXPECT_NO_DATA,
-	VALIDATE_IMAGEDESC_ATTACHMENT_PIXELFORMAT,
-	VALIDATE_IMAGEDESC_ATTACHMENT_RESOLVE_EXPECT_NO_MSAA,
-	VALIDATE_IMAGEDESC_ATTACHMENT_NO_MSAA_SUPPORT,
-	VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_NUM_MIPMAPS,
-	VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_3D_IMAGE,
-	VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_CUBE_IMAGE,
-	VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_ARRAY_IMAGE,
-	VALIDATE_IMAGEDESC_STORAGEIMAGE_PIXELFORMAT,
-	VALIDATE_IMAGEDESC_STORAGEIMAGE_EXPECT_NO_MSAA,
-	VALIDATE_IMAGEDESC_INJECTED_NO_DATA,
-	VALIDATE_IMAGEDESC_DYNAMIC_NO_DATA,
-	VALIDATE_IMAGEDESC_COMPRESSED_IMMUTABLE,
-	VALIDATE_SAMPLERDESC_CANARY,
-	VALIDATE_SAMPLERDESC_ANISTROPIC_REQUIRES_LINEAR_FILTERING,
-	VALIDATE_SHADERDESC_CANARY,
-	VALIDATE_SHADERDESC_VERTEX_SOURCE,
-	VALIDATE_SHADERDESC_FRAGMENT_SOURCE,
-	VALIDATE_SHADERDESC_COMPUTE_SOURCE,
-	VALIDATE_SHADERDESC_VERTEX_SOURCE_OR_BYTECODE,
-	VALIDATE_SHADERDESC_FRAGMENT_SOURCE_OR_BYTECODE,
-	VALIDATE_SHADERDESC_COMPUTE_SOURCE_OR_BYTECODE,
-	VALIDATE_SHADERDESC_INVALID_SHADER_COMBO,
-	VALIDATE_SHADERDESC_NO_BYTECODE_SIZE,
-	VALIDATE_SHADERDESC_METAL_THREADS_PER_THREADGROUP_INITIALIZED,
-	VALIDATE_SHADERDESC_METAL_THREADS_PER_THREADGROUP_MULTIPLE_32,
-	VALIDATE_SHADERDESC_UNIFORMBLOCK_NO_CONT_MEMBERS,
-	VALIDATE_SHADERDESC_UNIFORMBLOCK_SIZE_IS_ZERO,
-	VALIDATE_SHADERDESC_UNIFORMBLOCK_METAL_BUFFER_SLOT_COLLISION,
-	VALIDATE_SHADERDESC_UNIFORMBLOCK_HLSL_REGISTER_B_COLLISION,
-	VALIDATE_SHADERDESC_UNIFORMBLOCK_WGSL_GROUP0_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_UNIFORMBLOCK_SPIRV_SET0_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_UNIFORMBLOCK_NO_MEMBERS,
-	VALIDATE_SHADERDESC_UNIFORMBLOCK_UNIFORM_GLSL_NAME,
-	VALIDATE_SHADERDESC_UNIFORMBLOCK_SIZE_MISMATCH,
-	VALIDATE_SHADERDESC_UNIFORMBLOCK_ARRAY_COUNT,
-	VALIDATE_SHADERDESC_UNIFORMBLOCK_STD140_ARRAY_TYPE,
-	VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_METAL_BUFFER_SLOT_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_HLSL_REGISTER_T_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_HLSL_REGISTER_U_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_GLSL_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_WGSL_GROUP1_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_SPIRV_SET1_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_EXPECT_COMPUTE_STAGE,
-	VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_METAL_TEXTURE_SLOT_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_HLSL_REGISTER_U_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_GLSL_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_WGSL_GROUP1_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_SPIRV_SET1_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_TEXTURE_METAL_TEXTURE_SLOT_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_TEXTURE_HLSL_REGISTER_T_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_TEXTURE_WGSL_GROUP1_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_VIEW_TEXTURE_SPIRV_SET1_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_SAMPLER_METAL_SAMPLER_SLOT_COLLISION,
-	VALIDATE_SHADERDESC_SAMPLER_HLSL_REGISTER_S_COLLISION,
-	VALIDATE_SHADERDESC_SAMPLER_WGSL_GROUP1_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_SAMPLER_SPIRV_SET1_BINDING_COLLISION,
-	VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_VIEW_SLOT_OUT_OF_RANGE,
-	VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_SAMPLER_SLOT_OUT_OF_RANGE,
-	VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_TEXTURE_STAGE_MISMATCH,
-	VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_EXPECT_TEXTURE_VIEW,
-	VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_SAMPLER_STAGE_MISMATCH,
-	VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_GLSL_NAME,
-	VALIDATE_SHADERDESC_NONFILTERING_SAMPLER_REQUIRED,
-	VALIDATE_SHADERDESC_COMPARISON_SAMPLER_REQUIRED,
-	VALIDATE_SHADERDESC_TEXVIEW_NOT_REFERENCED_BY_TEXTURE_SAMPLER_PAIRS,
-	VALIDATE_SHADERDESC_SAMPLER_NOT_REFERENCED_BY_TEXTURE_SAMPLER_PAIRS,
-	VALIDATE_SHADERDESC_ATTR_STRING_TOO_LONG,
-	VALIDATE_PIPELINEDESC_CANARY,
-	VALIDATE_PIPELINEDESC_SHADER,
-	VALIDATE_PIPELINEDESC_COMPUTE_SHADER_EXPECTED,
-	VALIDATE_PIPELINEDESC_NO_COMPUTE_SHADER_EXPECTED,
-	VALIDATE_PIPELINEDESC_NO_CONT_ATTRS,
-	VALIDATE_PIPELINEDESC_ATTR_BASETYPE_MISMATCH,
-	VALIDATE_PIPELINEDESC_LAYOUT_STRIDE4,
-	VALIDATE_PIPELINEDESC_ATTR_SEMANTICS,
-	VALIDATE_PIPELINEDESC_SHADER_READONLY_STORAGEBUFFERS,
-	VALIDATE_PIPELINEDESC_BLENDOP_MINMAX_REQUIRES_BLENDFACTOR_ONE,
-	VALIDATE_VIEWDESC_CANARY,
-	VALIDATE_VIEWDESC_UNIQUE_VIEWTYPE,
-	VALIDATE_VIEWDESC_ANY_VIEWTYPE,
-	VALIDATE_VIEWDESC_RESOURCE_ALIVE,
-	VALIDATE_VIEWDESC_RESOURCE_FAILED,
-	VALIDATE_VIEWDESC_STORAGEBUFFER_OFFSET_VS_BUFFER_SIZE,
-	VALIDATE_VIEWDESC_STORAGEBUFFER_OFFSET_MULTIPLE_256,
-	VALIDATE_VIEWDESC_STORAGEBUFFER_USAGE,
-	VALIDATE_VIEWDESC_STORAGEIMAGE_USAGE,
-	VALIDATE_VIEWDESC_COLORATTACHMENT_USAGE,
-	VALIDATE_VIEWDESC_RESOLVEATTACHMENT_USAGE,
-	VALIDATE_VIEWDESC_DEPTHSTENCILATTACHMENT_USAGE,
-	VALIDATE_VIEWDESC_IMAGE_MIPLEVEL,
-	VALIDATE_VIEWDESC_IMAGE_2D_SLICE,
-	VALIDATE_VIEWDESC_IMAGE_CUBEMAP_SLICE,
-	VALIDATE_VIEWDESC_IMAGE_ARRAY_SLICE,
-	VALIDATE_VIEWDESC_IMAGE_3D_SLICE,
-	VALIDATE_VIEWDESC_TEXTURE_EXPECT_NO_MSAA,
-	VALIDATE_VIEWDESC_TEXTURE_MIPLEVELS,
-	VALIDATE_VIEWDESC_TEXTURE_2D_SLICES,
-	VALIDATE_VIEWDESC_TEXTURE_CUBEMAP_SLICES,
-	VALIDATE_VIEWDESC_TEXTURE_ARRAY_SLICES,
-	VALIDATE_VIEWDESC_TEXTURE_3D_SLICES,
-	VALIDATE_VIEWDESC_STORAGEIMAGE_PIXELFORMAT,
-	VALIDATE_VIEWDESC_COLORATTACHMENT_PIXELFORMAT,
-	VALIDATE_VIEWDESC_DEPTHSTENCILATTACHMENT_PIXELFORMAT,
-	VALIDATE_VIEWDESC_RESOLVEATTACHMENT_SAMPLECOUNT,
-	VALIDATE_BEGINPASS_CANARY,
-	VALIDATE_BEGINPASS_COMPUTEPASS_EXPECT_NO_ATTACHMENTS,
-	VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_WIDTH,
-	VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_WIDTH_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_HEIGHT,
-	VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_HEIGHT_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_SAMPLECOUNT,
-	VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_SAMPLECOUNT_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_COLORFORMAT,
-	VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_COLORFORMAT_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_DEPTHFORMAT_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_CURRENTDRAWABLE,
-	VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_CURRENTDRAWABLE_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_DEPTHSTENCILTEXTURE,
-	VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_DEPTHSTENCILTEXTURE_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_MSAACOLORTEXTURE,
-	VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_MSAACOLORTEXTURE_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_RENDERVIEW,
-	VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_RENDERVIEW_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_RESOLVEVIEW,
-	VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_RESOLVEVIEW_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_DEPTHSTENCILVIEW,
-	VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_DEPTHSTENCILVIEW_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_RENDERVIEW,
-	VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_RENDERVIEW_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_RESOLVEVIEW,
-	VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_RESOLVEVIEW_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_DEPTHSTENCILVIEW,
-	VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_DEPTHSTENCILVIEW_NOTSET,
-	VALIDATE_BEGINPASS_SWAPCHAIN_GL_EXPECT_FRAMEBUFFER_NOTSET,
-	VALIDATE_BEGINPASS_COLORATTACHMENTVIEWS_CONTINUOUS,
-	VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_ALIVE,
-	VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_VALID,
-	VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_TYPE,
-	VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_IMAGE_ALIVE,
-	VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_IMAGE_VALID,
-	VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_SIZES,
-	VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_SAMPLECOUNT,
-	VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_SAMPLECOUNTS_EQUAL,
-	VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_NO_COLORATTACHMENTVIEW,
-	VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_ALIVE,
-	VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_VALID,
-	VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_TYPE,
-	VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_IMAGE_ALIVE,
-	VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_IMAGE_VALID,
-	VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_SIZES,
-	VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEWS_CONTINUOUS,
-	VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_ALIVE,
-	VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_VALID,
-	VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_TYPE,
-	VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_IMAGE_ALIVE,
-	VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_IMAGE_VALID,
-	VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_SIZES,
-	VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_SAMPLECOUNT,
-	VALIDATE_BEGINPASS_ATTACHMENTS_EXPECTED,
-	VALIDATE_AVP_RENDERPASS_EXPECTED,
-	VALIDATE_ASR_RENDERPASS_EXPECTED,
-	VALIDATE_APIP_PIPELINE_VALID_ID,
-	VALIDATE_APIP_PIPELINE_EXISTS,
-	VALIDATE_APIP_PIPELINE_VALID,
-	VALIDATE_APIP_PASS_EXPECTED,
-	VALIDATE_APIP_PIPELINE_SHADER_ALIVE,
-	VALIDATE_APIP_PIPELINE_SHADER_VALID,
-	VALIDATE_APIP_COMPUTEPASS_EXPECTED,
-	VALIDATE_APIP_RENDERPASS_EXPECTED,
-	VALIDATE_APIP_SWAPCHAIN_COLOR_COUNT,
-	VALIDATE_APIP_SWAPCHAIN_COLOR_FORMAT,
-	VALIDATE_APIP_SWAPCHAIN_DEPTH_FORMAT,
-	VALIDATE_APIP_SWAPCHAIN_SAMPLE_COUNT,
-	VALIDATE_APIP_ATTACHMENTS_ALIVE,
-	VALIDATE_APIP_COLORATTACHMENTS_COUNT,
-	VALIDATE_APIP_COLORATTACHMENTS_VIEW_VALID,
-	VALIDATE_APIP_COLORATTACHMENTS_IMAGE_VALID,
-	VALIDATE_APIP_COLORATTACHMENTS_FORMAT,
-	VALIDATE_APIP_DEPTHSTENCILATTACHMENT_VIEW_VALID,
-	VALIDATE_APIP_DEPTHSTENCILATTACHMENT_IMAGE_VALID,
-	VALIDATE_APIP_DEPTHSTENCILATTACHMENT_FORMAT,
-	VALIDATE_APIP_ATTACHMENT_SAMPLE_COUNT,
-	VALIDATE_ABND_PASS_EXPECTED,
-	VALIDATE_ABND_EMPTY_BINDINGS,
-	VALIDATE_ABND_NO_PIPELINE,
-	VALIDATE_ABND_PIPELINE_ALIVE,
-	VALIDATE_ABND_PIPELINE_VALID,
-	VALIDATE_ABND_PIPELINE_SHADER_ALIVE,
-	VALIDATE_ABND_PIPELINE_SHADER_VALID,
-	VALIDATE_ABND_COMPUTE_EXPECTED_NO_VBUFS,
-	VALIDATE_ABND_COMPUTE_EXPECTED_NO_IBUF,
-	VALIDATE_ABND_EXPECTED_VBUF,
-	VALIDATE_ABND_VBUF_ALIVE,
-	VALIDATE_ABND_VBUF_USAGE,
-	VALIDATE_ABND_VBUF_OVERFLOW,
-	VALIDATE_ABND_EXPECTED_NO_IBUF,
-	VALIDATE_ABND_EXPECTED_IBUF,
-	VALIDATE_ABND_IBUF_ALIVE,
-	VALIDATE_ABND_IBUF_USAGE,
-	VALIDATE_ABND_IBUF_OVERFLOW,
-	VALIDATE_ABND_EXPECTED_VIEW_BINDING,
-	VALIDATE_ABND_VIEW_ALIVE,
-	VALIDATE_ABND_EXPECT_TEXVIEW,
-	VALIDATE_ABND_EXPECT_SBVIEW,
-	VALIDATE_ABND_EXPECT_SIMGVIEW,
-	VALIDATE_ABND_TEXVIEW_IMAGETYPE_MISMATCH,
-	VALIDATE_ABND_TEXVIEW_EXPECTED_MULTISAMPLED_IMAGE,
-	VALIDATE_ABND_TEXVIEW_EXPECTED_NON_MULTISAMPLED_IMAGE,
-	VALIDATE_ABND_TEXVIEW_EXPECTED_FILTERABLE_IMAGE,
-	VALIDATE_ABND_TEXVIEW_EXPECTED_DEPTH_IMAGE,
-	VALIDATE_ABND_SBVIEW_READWRITE_IMMUTABLE,
-	VALIDATE_ABND_SIMGVIEW_COMPUTE_PASS_EXPECTED,
-	VALIDATE_ABND_SIMGVIEW_IMAGETYPE_MISMATCH,
-	VALIDATE_ABND_SIMGVIEW_ACCESSFORMAT,
-	VALIDATE_ABND_EXPECTED_SAMPLER_BINDING,
-	VALIDATE_ABND_UNEXPECTED_SAMPLER_COMPARE_NEVER,
-	VALIDATE_ABND_EXPECTED_SAMPLER_COMPARE_NEVER,
-	VALIDATE_ABND_EXPECTED_NONFILTERING_SAMPLER,
-	VALIDATE_ABND_SAMPLER_ALIVE,
-	VALIDATE_ABND_SAMPLER_VALID,
-	VALIDATE_ABND_TEXTURE_BINDING_VS_DEPTHSTENCIL_ATTACHMENT,
-	VALIDATE_ABND_TEXTURE_BINDING_VS_COLOR_ATTACHMENT,
-	VALIDATE_ABND_TEXTURE_BINDING_VS_RESOLVE_ATTACHMENT,
-	VALIDATE_ABND_TEXTURE_VS_STORAGEIMAGE_BINDING,
-	VALIDATE_AU_PASS_EXPECTED,
-	VALIDATE_AU_NO_PIPELINE,
-	VALIDATE_AU_PIPELINE_ALIVE,
-	VALIDATE_AU_PIPELINE_VALID,
-	VALIDATE_AU_PIPELINE_SHADER_ALIVE,
-	VALIDATE_AU_PIPELINE_SHADER_VALID,
-	VALIDATE_AU_NO_UNIFORMBLOCK_AT_SLOT,
-	VALIDATE_AU_SIZE,
-	VALIDATE_DRAW_RENDERPASS_EXPECTED,
-	VALIDATE_DRAW_BASEELEMENT_GE_ZERO,
-	VALIDATE_DRAW_NUMELEMENTS_GE_ZERO,
-	VALIDATE_DRAW_NUMINSTANCES_GE_ZERO,
-	VALIDATE_DRAW_EX_RENDERPASS_EXPECTED,
-	VALIDATE_DRAW_EX_BASEELEMENT_GE_ZERO,
-	VALIDATE_DRAW_EX_NUMELEMENTS_GE_ZERO,
-	VALIDATE_DRAW_EX_NUMINSTANCES_GE_ZERO,
-	VALIDATE_DRAW_EX_BASEINSTANCE_GE_ZERO,
-	VALIDATE_DRAW_EX_BASEVERTEX_VS_INDEXED,
-	VALIDATE_DRAW_EX_BASEINSTANCE_VS_INSTANCED,
-	VALIDATE_DRAW_EX_BASEVERTEX_NOT_SUPPORTED,
-	VALIDATE_DRAW_EX_BASEINSTANCE_NOT_SUPPORTED,
-	VALIDATE_DRAW_REQUIRED_BINDINGS_OR_UNIFORMS_MISSING,
-	VALIDATE_DISPATCH_COMPUTEPASS_EXPECTED,
-	VALIDATE_DISPATCH_NUMGROUPSX,
-	VALIDATE_DISPATCH_NUMGROUPSY,
-	VALIDATE_DISPATCH_NUMGROUPSZ,
-	VALIDATE_DISPATCH_REQUIRED_BINDINGS_OR_UNIFORMS_MISSING,
-	VALIDATE_UPDATEBUF_USAGE,
-	VALIDATE_UPDATEBUF_SIZE,
-	VALIDATE_UPDATEBUF_ONCE,
-	VALIDATE_UPDATEBUF_APPEND,
-	VALIDATE_APPENDBUF_USAGE,
-	VALIDATE_APPENDBUF_SIZE,
-	VALIDATE_APPENDBUF_UPDATE,
-	VALIDATE_UPDIMG_USAGE,
-	VALIDATE_UPDIMG_ONCE,
-	VALIDATION_FAILED,
+    OK,
+    MALLOC_FAILED,
+    GL_TEXTURE_FORMAT_NOT_SUPPORTED,
+    GL_3D_TEXTURES_NOT_SUPPORTED,
+    GL_ARRAY_TEXTURES_NOT_SUPPORTED,
+    GL_STORAGEBUFFER_GLSL_BINDING_OUT_OF_RANGE,
+    GL_STORAGEIMAGE_GLSL_BINDING_OUT_OF_RANGE,
+    GL_SHADER_COMPILATION_FAILED,
+    GL_SHADER_LINKING_FAILED,
+    GL_VERTEX_ATTRIBUTE_NOT_FOUND_IN_SHADER,
+    GL_UNIFORMBLOCK_NAME_NOT_FOUND_IN_SHADER,
+    GL_IMAGE_SAMPLER_NAME_NOT_FOUND_IN_SHADER,
+    GL_FRAMEBUFFER_STATUS_UNDEFINED,
+    GL_FRAMEBUFFER_STATUS_INCOMPLETE_ATTACHMENT,
+    GL_FRAMEBUFFER_STATUS_INCOMPLETE_MISSING_ATTACHMENT,
+    GL_FRAMEBUFFER_STATUS_UNSUPPORTED,
+    GL_FRAMEBUFFER_STATUS_INCOMPLETE_MULTISAMPLE,
+    GL_FRAMEBUFFER_STATUS_UNKNOWN,
+    GL_APPLE_PIXEL_UNPACK_OFFSET_BUG,
+    D3D11_FEATURE_LEVEL_0_DETECTED,
+    D3D11_CREATE_BUFFER_FAILED,
+    D3D11_CREATE_BUFFER_SRV_FAILED,
+    D3D11_CREATE_BUFFER_UAV_FAILED,
+    D3D11_CREATE_DEPTH_TEXTURE_UNSUPPORTED_PIXEL_FORMAT,
+    D3D11_CREATE_DEPTH_TEXTURE_FAILED,
+    D3D11_CREATE_2D_TEXTURE_UNSUPPORTED_PIXEL_FORMAT,
+    D3D11_CREATE_2D_TEXTURE_FAILED,
+    D3D11_CREATE_2D_SRV_FAILED,
+    D3D11_CREATE_3D_TEXTURE_UNSUPPORTED_PIXEL_FORMAT,
+    D3D11_CREATE_3D_TEXTURE_FAILED,
+    D3D11_CREATE_3D_SRV_FAILED,
+    D3D11_CREATE_MSAA_TEXTURE_FAILED,
+    D3D11_CREATE_SAMPLER_STATE_FAILED,
+    D3D11_UNIFORMBLOCK_HLSL_REGISTER_B_OUT_OF_RANGE,
+    D3D11_STORAGEBUFFER_HLSL_REGISTER_T_OUT_OF_RANGE,
+    D3D11_STORAGEBUFFER_HLSL_REGISTER_U_OUT_OF_RANGE,
+    D3D11_IMAGE_HLSL_REGISTER_T_OUT_OF_RANGE,
+    D3D11_STORAGEIMAGE_HLSL_REGISTER_U_OUT_OF_RANGE,
+    D3D11_SAMPLER_HLSL_REGISTER_S_OUT_OF_RANGE,
+    D3D11_LOAD_D3DCOMPILER_47_DLL_FAILED,
+    D3D11_SHADER_COMPILATION_FAILED,
+    D3D11_SHADER_COMPILATION_OUTPUT,
+    D3D11_CREATE_CONSTANT_BUFFER_FAILED,
+    D3D11_CREATE_INPUT_LAYOUT_FAILED,
+    D3D11_CREATE_RASTERIZER_STATE_FAILED,
+    D3D11_CREATE_DEPTH_STENCIL_STATE_FAILED,
+    D3D11_CREATE_BLEND_STATE_FAILED,
+    D3D11_CREATE_RTV_FAILED,
+    D3D11_CREATE_DSV_FAILED,
+    D3D11_CREATE_UAV_FAILED,
+    D3D11_MAP_FOR_WRITE_BUFFER_TRANSIENT_FAILED,
+    METAL_CREATE_BUFFER_FAILED,
+    METAL_TEXTURE_FORMAT_NOT_SUPPORTED,
+    METAL_CREATE_TEXTURE_FAILED,
+    METAL_CREATE_SAMPLER_FAILED,
+    METAL_SHADER_COMPILATION_FAILED,
+    METAL_SHADER_CREATION_FAILED,
+    METAL_SHADER_COMPILATION_OUTPUT,
+    METAL_SHADER_ENTRY_NOT_FOUND,
+    METAL_UNIFORMBLOCK_MSL_BUFFER_SLOT_OUT_OF_RANGE,
+    METAL_STORAGEBUFFER_MSL_BUFFER_SLOT_OUT_OF_RANGE,
+    METAL_STORAGEIMAGE_MSL_TEXTURE_SLOT_OUT_OF_RANGE,
+    METAL_IMAGE_MSL_TEXTURE_SLOT_OUT_OF_RANGE,
+    METAL_SAMPLER_MSL_SAMPLER_SLOT_OUT_OF_RANGE,
+    METAL_CREATE_CPS_FAILED,
+    METAL_CREATE_CPS_OUTPUT,
+    METAL_CREATE_RPS_FAILED,
+    METAL_CREATE_RPS_OUTPUT,
+    METAL_CREATE_DSS_FAILED,
+    METAL_CREATE_TEXTUREVIEW_FAILED,
+    WGPU_BINDGROUPS_POOL_EXHAUSTED,
+    WGPU_BINDGROUPSCACHE_SIZE_GREATER_ONE,
+    WGPU_BINDGROUPSCACHE_SIZE_POW2,
+    WGPU_CREATEBINDGROUP_FAILED,
+    WGPU_CREATE_BUFFER_FAILED,
+    WGPU_CREATE_TEXTURE_FAILED,
+    WGPU_CREATE_TEXTURE_VIEW_FAILED,
+    WGPU_CREATE_SAMPLER_FAILED,
+    WGPU_CREATE_SHADER_MODULE_FAILED,
+    WGPU_SHADER_CREATE_BINDGROUP_LAYOUT_FAILED,
+    WGPU_UNIFORMBLOCK_WGSL_GROUP0_BINDING_OUT_OF_RANGE,
+    WGPU_TEXTURE_WGSL_GROUP1_BINDING_OUT_OF_RANGE,
+    WGPU_STORAGEBUFFER_WGSL_GROUP1_BINDING_OUT_OF_RANGE,
+    WGPU_STORAGEIMAGE_WGSL_GROUP1_BINDING_OUT_OF_RANGE,
+    WGPU_SAMPLER_WGSL_GROUP1_BINDING_OUT_OF_RANGE,
+    WGPU_CREATE_PIPELINE_LAYOUT_FAILED,
+    WGPU_CREATE_RENDER_PIPELINE_FAILED,
+    WGPU_CREATE_COMPUTE_PIPELINE_FAILED,
+    VULKAN_REQUIRED_EXTENSION_FUNCTION_MISSING,
+    VULKAN_ALLOC_DEVICE_MEMORY_NO_SUITABLE_MEMORY_TYPE,
+    VULKAN_ALLOCATE_MEMORY_FAILED,
+    VULKAN_ALLOC_BUFFER_DEVICE_MEMORY_FAILED,
+    VULKAN_ALLOC_IMAGE_DEVICE_MEMORY_FAILED,
+    VULKAN_DELETE_QUEUE_EXHAUSTED,
+    VULKAN_STAGING_CREATE_BUFFER_FAILED,
+    VULKAN_STAGING_ALLOCATE_MEMORY_FAILED,
+    VULKAN_STAGING_BIND_BUFFER_MEMORY_FAILED,
+    VULKAN_STAGING_TRANSIENT_BUFFER_OVERFLOW,
+    VULKAN_STAGING_IMAGE_ROW_PITCH_GREATER_STAGING_BUFFER,
+    VULKAN_CREATE_SHARED_BUFFER_FAILED,
+    VULKAN_ALLOCATE_SHARED_BUFFER_MEMORY_FAILED,
+    VULKAN_BIND_SHARED_BUFFER_MEMORY_FAILED,
+    VULKAN_MAP_SHARED_BUFFER_MEMORY_FAILED,
+    VULKAN_CREATE_BUFFER_FAILED,
+    VULKAN_BIND_BUFFER_MEMORY_FAILED,
+    VULKAN_CREATE_IMAGE_FAILED,
+    VULKAN_BIND_IMAGE_MEMORY_FAILED,
+    VULKAN_CREATE_SHADER_MODULE_FAILED,
+    VULKAN_UNIFORMBLOCK_SPIRV_SET0_BINDING_OUT_OF_RANGE,
+    VULKAN_TEXTURE_SPIRV_SET1_BINDING_OUT_OF_RANGE,
+    VULKAN_STORAGEBUFFER_SPIRV_SET1_BINDING_OUT_OF_RANGE,
+    VULKAN_STORAGEIMAGE_SPIRV_SET1_BINDING_OUT_OF_RANGE,
+    VULKAN_SAMPLER_SPIRV_SET1_BINDING_OUT_OF_RANGE,
+    VULKAN_CREATE_DESCRIPTOR_SET_LAYOUT_FAILED,
+    VULKAN_SHADER_UNIFORM_DESCRIPTOR_SET_SIZE_VS_CACHE_SIZE,
+    VULKAN_CREATE_PIPELINE_LAYOUT_FAILED,
+    VULKAN_CREATE_GRAPHICS_PIPELINE_FAILED,
+    VULKAN_CREATE_COMPUTE_PIPELINE_FAILED,
+    VULKAN_CREATE_IMAGE_VIEW_FAILED,
+    VULKAN_VIEW_MAX_DESCRIPTOR_SIZE,
+    VULKAN_CREATE_SAMPLER_FAILED,
+    VULKAN_SAMPLER_MAX_DESCRIPTOR_SIZE,
+    VULKAN_WAIT_FOR_FENCE_FAILED,
+    VULKAN_UNIFORM_BUFFER_OVERFLOW,
+    VULKAN_DESCRIPTOR_BUFFER_OVERFLOW,
+    IDENTICAL_COMMIT_LISTENER,
+    COMMIT_LISTENER_ARRAY_FULL,
+    TRACE_HOOKS_NOT_ENABLED,
+    DEALLOC_BUFFER_INVALID_STATE,
+    DEALLOC_IMAGE_INVALID_STATE,
+    DEALLOC_SAMPLER_INVALID_STATE,
+    DEALLOC_SHADER_INVALID_STATE,
+    DEALLOC_PIPELINE_INVALID_STATE,
+    DEALLOC_VIEW_INVALID_STATE,
+    INIT_BUFFER_INVALID_STATE,
+    INIT_IMAGE_INVALID_STATE,
+    INIT_SAMPLER_INVALID_STATE,
+    INIT_SHADER_INVALID_STATE,
+    INIT_PIPELINE_INVALID_STATE,
+    INIT_VIEW_INVALID_STATE,
+    UNINIT_BUFFER_INVALID_STATE,
+    UNINIT_IMAGE_INVALID_STATE,
+    UNINIT_SAMPLER_INVALID_STATE,
+    UNINIT_SHADER_INVALID_STATE,
+    UNINIT_PIPELINE_INVALID_STATE,
+    UNINIT_VIEW_INVALID_STATE,
+    FAIL_BUFFER_INVALID_STATE,
+    FAIL_IMAGE_INVALID_STATE,
+    FAIL_SAMPLER_INVALID_STATE,
+    FAIL_SHADER_INVALID_STATE,
+    FAIL_PIPELINE_INVALID_STATE,
+    FAIL_VIEW_INVALID_STATE,
+    BUFFER_POOL_EXHAUSTED,
+    IMAGE_POOL_EXHAUSTED,
+    SAMPLER_POOL_EXHAUSTED,
+    SHADER_POOL_EXHAUSTED,
+    PIPELINE_POOL_EXHAUSTED,
+    VIEW_POOL_EXHAUSTED,
+    BEGINPASS_TOO_MANY_COLOR_ATTACHMENTS,
+    BEGINPASS_TOO_MANY_RESOLVE_ATTACHMENTS,
+    BEGINPASS_ATTACHMENTS_ALIVE,
+    DRAW_WITHOUT_BINDINGS,
+    WRITE_BUFFER_TRANSIENT_BUFFER_ALIVE,
+    WRITE_BUFFER_TRANSIENT_BUFFER_VALID,
+    WRITE_IMAGE_TRANSIENT_IMAGE_ALIVE,
+    WRITE_IMAGE_TRANSIENT_IMAGE_VALID,
+    WRITE_BUFFER_UNSEALED_BUFFER_ALIVE,
+    WRITE_BUFFER_UNSEALED_BUFFER_UNSEALED,
+    WRITE_IMAGE_UNSEALED_IMAGE_ALIVE,
+    WRITE_IMAGE_UNSEALED_IMAGE_UNSEALED,
+    SEAL_BUFFER_ALIVE,
+    SEAL_IMAGE_ALIVE,
+    COPY_BUFFER_TO_BUFFER_SRC_ALIVE,
+    COPY_BUFFER_TO_BUFFER_DST_ALIVE,
+    COPY_BUFFER_TO_BUFFER_SRC_VALID,
+    COPY_BUFFER_TO_BUFFER_DST_VALID,
+    COPY_BUFFER_TO_IMAGE_SRC_ALIVE,
+    COPY_BUFFER_TO_IMAGE_DST_ALIVE,
+    COPY_BUFFER_TO_IMAGE_SRC_VALID,
+    COPY_BUFFER_TO_IMAGE_DST_VALID,
+    COPY_IMAGE_TO_IMAGE_SRC_ALIVE,
+    COPY_IMAGE_TO_IMAGE_DST_ALIVE,
+    COPY_IMAGE_TO_IMAGE_SRC_VALID,
+    COPY_IMAGE_TO_IMAGE_DST_VALID,
+    DRAW_INDIRECT_BUFFER_ALIVE,
+    DISPATCH_INDIRECT_BUFFER_ALIVE,
+    SHADERDESC_TOO_MANY_VERTEXSTAGE_TEXTURES,
+    SHADERDESC_TOO_MANY_FRAGMENTSTAGE_TEXTURES,
+    SHADERDESC_TOO_MANY_COMPUTESTAGE_TEXTURES,
+    SHADERDESC_TOO_MANY_VERTEXSTAGE_STORAGEBUFFERS,
+    SHADERDESC_TOO_MANY_FRAGMENTSTAGE_STORAGEBUFFERS,
+    SHADERDESC_TOO_MANY_COMPUTESTAGE_STORAGEBUFFERS,
+    SHADERDESC_TOO_MANY_VERTEXSTAGE_STORAGEIMAGES,
+    SHADERDESC_TOO_MANY_FRAGMENTSTAGE_STORAGEIMAGES,
+    SHADERDESC_TOO_MANY_COMPUTESTAGE_STORAGEIMAGES,
+    SHADERDESC_TOO_MANY_VERTEXSTAGE_TEXTURESAMPLERPAIRS,
+    SHADERDESC_TOO_MANY_FRAGMENTSTAGE_TEXTURESAMPLERPAIRS,
+    SHADERDESC_TOO_MANY_COMPUTESTAGE_TEXTURESAMPLERPAIRS,
+    VALIDATE_BUFFERDESC_CANARY,
+    VALIDATE_BUFFERDESC_EXPECT_NONZERO_SIZE,
+    VALIDATE_BUFFERDESC_STAGING_VS_VERTEXBUFFER,
+    VALIDATE_BUFFERDESC_STAGING_VS_INDEXBUFFER,
+    VALIDATE_BUFFERDESC_STAGING_VS_STORAGEBUFFER,
+    VALIDATE_BUFFERDESC_STAGING_VS_INDIRECTBUFFER,
+    VALIDATE_BUFFERDESC_STAGING_VS_INJECTED,
+    VALIDATE_BUFFERDESC_STAGING_VS_COPYDST,
+    VALIDATE_BUFFERDESC_STAGING_VS_INITIALDATA,
+    VALIDATE_BUFFERDESC_STAGING_COPYSRC,
+    VALIDATE_BUFFERDESC_SEPARATE_BUFFER_TYPES,
+    VALIDATE_BUFFERDESC_WRITEUNSEALED_VS_WRITETRANSIENT,
+    VALIDATE_BUFFERDESC_WRITEUNSEALED_VS_STAGING,
+    VALIDATE_BUFFERDESC_WRITEUNSEALED_VS_INITIALDATA,
+    VALIDATE_BUFFERDESC_WRITETRANSIENT_VS_COPYDST,
+    VALIDATE_BUFFERDESC_WRITETRANSIENT_VS_INITIALDATA,
+    VALIDATE_BUFFERDESC_WRITETRANSIENT_VS_INJECTED,
+    VALIDATE_BUFFERDESC_EXPECT_MATCHING_DATA_SIZE,
+    VALIDATE_BUFFERDESC_EXPECT_ZERO_DATA_SIZE,
+    VALIDATE_BUFFERDESC_EXPECT_DATA,
+    VALIDATE_BUFFERDESC_STORAGEBUFFER_SUPPORTED,
+    VALIDATE_BUFFERDESC_STORAGEBUFFER_SIZE_MULTIPLE_4,
+    VALIDATE_BUFFERDESC_INDIRECTBUFFER_SUPPORTED,
+    VALIDATE_BUFFERDESC_INDIRECTBUFFER_SIZE_MULTIPLE_4,
+    VALIDATE_IMAGEDESC_DATA_SIZE,
+    VALIDATE_IMAGEDESC_CANARY,
+    VALIDATE_IMAGEDESC_ANY_ATTACHMENT_VS_COPYDST,
+    VALIDATE_IMAGEDESC_ANY_ATTACHMENT_VS_INITIALDATA,
+    VALIDATE_IMAGEDESC_ANY_ATTACHMENT_VS_WRITETRANSIENT,
+    VALIDATE_IMAGEDESC_ANY_ATTACHMENT_VS_WRITEUNSEALED,
+    VALIDATE_IMAGEDESC_COLOR_ATTACHMENT_PIXELFORMAT,
+    VALIDATE_IMAGEDESC_COLOR_ATTACHMENT_VS_DEPTHSTENCIL_ATTACHMENT,
+    VALIDATE_IMAGEDESC_RESOLVE_ATTACHMENT_EXPECT_NO_MSAA,
+    VALIDATE_IMAGEDESC_RESOLVE_ATTACHMENT_VS_DEPTHSTENCIL_ATTACHMENT,
+    VALIDATE_IMAGEDESC_DEPTHFORMAT_VS_INITIALDATA,
+    VALIDATE_IMAGEDESC_DEPTHFORMAT_VS_WRITEUNSEALED,
+    VALIDATE_IMAGEDESC_DEPTHFORMAT_3D_IMAGE,
+    VALIDATE_IMAGEDESC_DEPTHFORMAT_ATTACHMENT_OR_COPYDST,
+    VALIDATE_IMAGEDESC_DEPTHSTENCIL_ATTACHMENT_PIXELFORMAT,
+    VALIDATE_IMAGEDESC_DEPTHSTENCIL_ATTACHMENT_VS_STORAGEIMAGE,
+    VALIDATE_IMAGEDESC_STORAGEIMAGE_VS_WRITETRANSIENT,
+    VALIDATE_IMAGEDESC_WRITETRANSIENT_VS_COPYDST,
+    VALIDATE_IMAGEDESC_WRITETRANSIENT_VS_INITIALDATA,
+    VALIDATE_IMAGEDESC_WRITETRANSIENT_VS_INJECTED,
+    VALIDATE_IMAGEDESC_WRITEUNSEALED_VS_INITIALDATA,
+    VALIDATE_IMAGEDESC_WRITEUNSEALED_VS_WRITETRANSIENT,
+    VALIDATE_IMAGEDESC_INITIAL_DATA_REQUIRED,
+    VALIDATE_IMAGEDESC_INJECTED_EXPECT_NO_DATA,
+    VALIDATE_IMAGEDESC_NO_DATA_BUT_SIZE_SET,
+    VALIDATE_IMAGEDESC_IMAGETYPE_2D_NUMSLICES,
+    VALIDATE_IMAGEDESC_IMAGETYPE_CUBE_NUMSLICES,
+    VALIDATE_IMAGEDESC_IMAGETYPE_ARRAY_NUMSLICES,
+    VALIDATE_IMAGEDESC_IMAGETYPE_3D_NUMSLICES,
+    VALIDATE_IMAGEDESC_WIDTH,
+    VALIDATE_IMAGEDESC_HEIGHT,
+    VALIDATE_IMAGEDESC_NUM_MIPMAPS,
+    VALIDATE_IMAGEDESC_MSAA_BUT_NO_ATTACHMENT,
+    VALIDATE_IMAGEDESC_ATTACHMENT_PIXELFORMAT,
+    VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_VS_COPY,
+    VALIDATE_IMAGEDESC_ATTACHMENT_NO_MSAA_SUPPORT,
+    VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_NUM_MIPMAPS,
+    VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_3D_IMAGE,
+    VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_CUBE_IMAGE,
+    VALIDATE_IMAGEDESC_ATTACHMENT_MSAA_ARRAY_IMAGE,
+    VALIDATE_IMAGEDESC_STORAGEIMAGE_PIXELFORMAT,
+    VALIDATE_IMAGEDESC_STORAGEIMAGE_EXPECT_NO_MSAA,
+    VALIDATE_SAMPLERDESC_CANARY,
+    VALIDATE_SAMPLERDESC_ANISTROPIC_REQUIRES_LINEAR_FILTERING,
+    VALIDATE_SHADERDESC_CANARY,
+    VALIDATE_SHADERDESC_VERTEX_SOURCE,
+    VALIDATE_SHADERDESC_FRAGMENT_SOURCE,
+    VALIDATE_SHADERDESC_COMPUTE_SOURCE,
+    VALIDATE_SHADERDESC_VERTEX_SOURCE_OR_BYTECODE,
+    VALIDATE_SHADERDESC_FRAGMENT_SOURCE_OR_BYTECODE,
+    VALIDATE_SHADERDESC_COMPUTE_SOURCE_OR_BYTECODE,
+    VALIDATE_SHADERDESC_INVALID_SHADER_COMBO,
+    VALIDATE_SHADERDESC_NO_BYTECODE_SIZE,
+    VALIDATE_SHADERDESC_METAL_THREADS_PER_THREADGROUP_INITIALIZED,
+    VALIDATE_SHADERDESC_METAL_THREADS_PER_THREADGROUP_MULTIPLE_32,
+    VALIDATE_SHADERDESC_UNIFORMBLOCK_NO_CONT_MEMBERS,
+    VALIDATE_SHADERDESC_UNIFORMBLOCK_SIZE_IS_ZERO,
+    VALIDATE_SHADERDESC_UNIFORMBLOCK_METAL_BUFFER_SLOT_COLLISION,
+    VALIDATE_SHADERDESC_UNIFORMBLOCK_HLSL_REGISTER_B_COLLISION,
+    VALIDATE_SHADERDESC_UNIFORMBLOCK_WGSL_GROUP0_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_UNIFORMBLOCK_SPIRV_SET0_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_UNIFORMBLOCK_NO_MEMBERS,
+    VALIDATE_SHADERDESC_UNIFORMBLOCK_UNIFORM_GLSL_NAME,
+    VALIDATE_SHADERDESC_UNIFORMBLOCK_SIZE_MISMATCH,
+    VALIDATE_SHADERDESC_UNIFORMBLOCK_ARRAY_COUNT,
+    VALIDATE_SHADERDESC_UNIFORMBLOCK_STD140_ARRAY_TYPE,
+    VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_VERTEXSHADER_READWRITE,
+    VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_METAL_BUFFER_SLOT_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_HLSL_REGISTER_T_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_HLSL_REGISTER_U_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_GLSL_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_WGSL_GROUP1_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_STORAGEBUFFER_SPIRV_SET1_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_EXPECT_COMPUTE_STAGE,
+    VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_METAL_TEXTURE_SLOT_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_HLSL_REGISTER_U_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_GLSL_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_WGSL_GROUP1_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_STORAGEIMAGE_SPIRV_SET1_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_TEXTURE_METAL_TEXTURE_SLOT_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_TEXTURE_HLSL_REGISTER_T_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_TEXTURE_WGSL_GROUP1_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_VIEW_TEXTURE_SPIRV_SET1_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_SAMPLER_METAL_SAMPLER_SLOT_COLLISION,
+    VALIDATE_SHADERDESC_SAMPLER_HLSL_REGISTER_S_COLLISION,
+    VALIDATE_SHADERDESC_SAMPLER_WGSL_GROUP1_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_SAMPLER_SPIRV_SET1_BINDING_COLLISION,
+    VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_VIEW_SLOT_OUT_OF_RANGE,
+    VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_SAMPLER_SLOT_OUT_OF_RANGE,
+    VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_TEXTURE_STAGE_MISMATCH,
+    VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_EXPECT_TEXTURE_VIEW,
+    VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_SAMPLER_STAGE_MISMATCH,
+    VALIDATE_SHADERDESC_TEXTURE_SAMPLER_PAIR_GLSL_NAME,
+    VALIDATE_SHADERDESC_NONFILTERING_SAMPLER_REQUIRED,
+    VALIDATE_SHADERDESC_COMPARISON_SAMPLER_REQUIRED,
+    VALIDATE_SHADERDESC_TEXVIEW_NOT_REFERENCED_BY_TEXTURE_SAMPLER_PAIRS,
+    VALIDATE_SHADERDESC_SAMPLER_NOT_REFERENCED_BY_TEXTURE_SAMPLER_PAIRS,
+    VALIDATE_SHADERDESC_ATTR_STRING_TOO_LONG,
+    VALIDATE_PIPELINEDESC_CANARY,
+    VALIDATE_PIPELINEDESC_SHADER,
+    VALIDATE_PIPELINEDESC_COMPUTE_SHADER_EXPECTED,
+    VALIDATE_PIPELINEDESC_NO_COMPUTE_SHADER_EXPECTED,
+    VALIDATE_PIPELINEDESC_NO_CONT_ATTRS,
+    VALIDATE_PIPELINEDESC_ATTR_BASETYPE_MISMATCH,
+    VALIDATE_PIPELINEDESC_ATTR_VERTEXFORMAT_INT10_N2_NOT_SUPPORTED,
+    VALIDATE_PIPELINEDESC_LAYOUT_STRIDE4,
+    VALIDATE_PIPELINEDESC_ATTR_SEMANTICS,
+    VALIDATE_PIPELINEDESC_SHADER_READONLY_STORAGEBUFFERS,
+    VALIDATE_PIPELINEDESC_SHADER_HLSL_REGISTER_U_VS_COLOR_COUNT,
+    VALIDATE_PIPELINEDESC_SHADER_HLSL_REGISTER_U_LIMIT,
+    VALIDATE_PIPELINEDESC_BLENDOP_MINMAX_REQUIRES_BLENDFACTOR_ONE,
+    VALIDATE_PIPELINEDESC_DUAL_SOURCE_BLENDING_NOT_SUPPORTED,
+    VALIDATE_PIPELINEDESC_DEPTH_FORMAT_NONE_BUT_DEPTH_WRITE_ENABLED,
+    VALIDATE_PIPELINEDESC_DEPTH_FORMAT_NONE_COMPARE_FUNC_MISMATCH,
+    VALIDATE_PIPELINEDESC_COLOR_COUNT,
+    VALIDATE_VIEWDESC_CANARY,
+    VALIDATE_VIEWDESC_UNIQUE_VIEWTYPE,
+    VALIDATE_VIEWDESC_ANY_VIEWTYPE,
+    VALIDATE_VIEWDESC_RESOURCE_ALIVE,
+    VALIDATE_VIEWDESC_RESOURCE_VALID,
+    VALIDATE_VIEWDESC_IMAGE_VALID_UNSEALED,
+    VALIDATE_VIEWDESC_STORAGEBUFFER_OFFSET_VS_BUFFER_SIZE,
+    VALIDATE_VIEWDESC_STORAGEBUFFER_OFFSET_MULTIPLE_256,
+    VALIDATE_VIEWDESC_STORAGEBUFFER_USAGE,
+    VALIDATE_VIEWDESC_STORAGEIMAGE_USAGE,
+    VALIDATE_VIEWDESC_COLORATTACHMENT_USAGE,
+    VALIDATE_VIEWDESC_RESOLVEATTACHMENT_USAGE,
+    VALIDATE_VIEWDESC_DEPTHSTENCILATTACHMENT_USAGE,
+    VALIDATE_VIEWDESC_IMAGE_MIPLEVEL,
+    VALIDATE_VIEWDESC_IMAGE_2D_SLICE,
+    VALIDATE_VIEWDESC_IMAGE_CUBEMAP_SLICE,
+    VALIDATE_VIEWDESC_IMAGE_ARRAY_SLICE,
+    VALIDATE_VIEWDESC_IMAGE_3D_SLICE,
+    VALIDATE_VIEWDESC_TEXTURE_EXPECT_NO_MSAA,
+    VALIDATE_VIEWDESC_TEXTURE_MIPLEVELS,
+    VALIDATE_VIEWDESC_TEXTURE_2D_SLICES,
+    VALIDATE_VIEWDESC_TEXTURE_CUBEMAP_SLICES,
+    VALIDATE_VIEWDESC_TEXTURE_ARRAY_SLICES,
+    VALIDATE_VIEWDESC_TEXTURE_3D_SLICES,
+    VALIDATE_BEGINPASS_CANARY,
+    VALIDATE_BEGINPASS_COMPUTEPASS_EXPECT_NO_ATTACHMENTS,
+    VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_WIDTH,
+    VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_WIDTH_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_HEIGHT,
+    VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_HEIGHT_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_SAMPLECOUNT,
+    VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_SAMPLECOUNT_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_COLORFORMAT,
+    VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_COLORFORMAT_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_EXPECT_DEPTHFORMAT_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_CURRENTDRAWABLE,
+    VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_CURRENTDRAWABLE_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_DEPTHSTENCILTEXTURE,
+    VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_DEPTHSTENCILTEXTURE_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_MSAACOLORTEXTURE,
+    VALIDATE_BEGINPASS_SWAPCHAIN_METAL_EXPECT_MSAACOLORTEXTURE_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_RENDERVIEW,
+    VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_RENDERVIEW_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_RESOLVEVIEW,
+    VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_RESOLVEVIEW_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_DEPTHSTENCILVIEW,
+    VALIDATE_BEGINPASS_SWAPCHAIN_D3D11_EXPECT_DEPTHSTENCILVIEW_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_RENDERVIEW,
+    VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_RENDERVIEW_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_RESOLVEVIEW,
+    VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_RESOLVEVIEW_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_DEPTHSTENCILVIEW,
+    VALIDATE_BEGINPASS_SWAPCHAIN_WGPU_EXPECT_DEPTHSTENCILVIEW_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_GL_EXPECT_FRAMEBUFFER_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_RENDERIMAGE,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_RENDERIMAGE_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_RENDERVIEW,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_RENDERVIEW_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_DEPTHSTENCILIMAGE,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_DEPTHSTENCILIMAGE_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_DEPTHSTENCILVIEW,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_DEPTHSTENCILVIEW_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_RESOLVEIMAGE,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_RESOLVEIMAGE_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_RESOLVEVIEW,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_RESOLVEVIEW_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_RENDERFINISHEDSEMAPHORE,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_RENDERFINISHEDSEMAPHORE_NOTSET,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_PRESENTCOMPLETESEMAPHORE,
+    VALIDATE_BEGINPASS_SWAPCHAIN_VULKAN_EXPECT_PRESENTCOMPLETESEMAPHORE_NOTSET,
+    VALIDATE_BEGINPASS_COLORATTACHMENTVIEWS_CONTINUOUS,
+    VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_ALIVE,
+    VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_VALID,
+    VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_TYPE,
+    VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_IMAGE_ALIVE,
+    VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_IMAGE_VALID,
+    VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_SIZES,
+    VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_SAMPLECOUNT,
+    VALIDATE_BEGINPASS_COLORATTACHMENTVIEW_SAMPLECOUNTS_EQUAL,
+    VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_NO_COLORATTACHMENTVIEW,
+    VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_ALIVE,
+    VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_VALID,
+    VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_TYPE,
+    VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_IMAGE_ALIVE,
+    VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_IMAGE_VALID,
+    VALIDATE_BEGINPASS_RESOLVEATTACHMENTVIEW_SIZES,
+    VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_ALIVE,
+    VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_VALID,
+    VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_TYPE,
+    VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_IMAGE_ALIVE,
+    VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_IMAGE_VALID,
+    VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_SIZES,
+    VALIDATE_BEGINPASS_DEPTHSTENCILATTACHMENTVIEW_SAMPLECOUNT,
+    VALIDATE_BEGINPASS_ATTACHMENTS_EXPECTED,
+    VALIDATE_AVP_RENDERPASS_EXPECTED,
+    VALIDATE_ASR_RENDERPASS_EXPECTED,
+    VALIDATE_APIP_PIPELINE_VALID_ID,
+    VALIDATE_APIP_PIPELINE_EXISTS,
+    VALIDATE_APIP_PIPELINE_VALID,
+    VALIDATE_APIP_PASS_EXPECTED,
+    VALIDATE_APIP_PIPELINE_SHADER_ALIVE,
+    VALIDATE_APIP_PIPELINE_SHADER_VALID,
+    VALIDATE_APIP_COMPUTEPASS_EXPECTED,
+    VALIDATE_APIP_RENDERPASS_EXPECTED,
+    VALIDATE_APIP_SWAPCHAIN_COLOR_COUNT,
+    VALIDATE_APIP_SWAPCHAIN_COLOR_FORMAT,
+    VALIDATE_APIP_SWAPCHAIN_DEPTH_FORMAT,
+    VALIDATE_APIP_SWAPCHAIN_SAMPLE_COUNT,
+    VALIDATE_APIP_ATTACHMENTS_ALIVE,
+    VALIDATE_APIP_COLORATTACHMENTS_COUNT,
+    VALIDATE_APIP_COLORATTACHMENTS_VIEW_VALID,
+    VALIDATE_APIP_COLORATTACHMENTS_IMAGE_VALID,
+    VALIDATE_APIP_COLORATTACHMENTS_FORMAT,
+    VALIDATE_APIP_DEPTHSTENCILATTACHMENT_VIEW_VALID,
+    VALIDATE_APIP_DEPTHSTENCILATTACHMENT_IMAGE_VALID,
+    VALIDATE_APIP_DEPTHSTENCILATTACHMENT_FORMAT,
+    VALIDATE_APIP_ATTACHMENT_SAMPLE_COUNT,
+    VALIDATE_ABND_PASS_EXPECTED,
+    VALIDATE_ABND_EMPTY_BINDINGS,
+    VALIDATE_ABND_NO_PIPELINE,
+    VALIDATE_ABND_PIPELINE_ALIVE,
+    VALIDATE_ABND_PIPELINE_VALID,
+    VALIDATE_ABND_PIPELINE_SHADER_ALIVE,
+    VALIDATE_ABND_PIPELINE_SHADER_VALID,
+    VALIDATE_ABND_COMPUTE_EXPECTED_NO_VBUFS,
+    VALIDATE_ABND_COMPUTE_EXPECTED_NO_IBUF,
+    VALIDATE_ABND_EXPECTED_VBUF,
+    VALIDATE_ABND_VBUF_ALIVE,
+    VALIDATE_ABND_VBUF_USAGE,
+    VALIDATE_ABND_VBUF_VS_SBVIEW_READWRITE,
+    VALIDATE_ABND_EXPECTED_NO_IBUF,
+    VALIDATE_ABND_EXPECTED_IBUF,
+    VALIDATE_ABND_IBUF_ALIVE,
+    VALIDATE_ABND_IBUF_USAGE,
+    VALIDATE_ABND_IBUF_VS_SBVIEW_READWRITE,
+    VALIDATE_ABND_EXPECTED_VIEW_BINDING,
+    VALIDATE_ABND_VIEW_ALIVE,
+    VALIDATE_ABND_EXPECT_TEXVIEW,
+    VALIDATE_ABND_EXPECT_SBVIEW,
+    VALIDATE_ABND_SBVIEW_READWRITE_VS_WRITETRANSIENT,
+    VALIDATE_ABND_SBVIEW_READONLY_VS_READWRITE,
+    VALIDATE_ABND_SBVIEW_READWRITE_VS_READ,
+    VALIDATE_ABND_EXPECT_SIMGVIEW,
+    VALIDATE_ABND_TEXVIEW_IMAGETYPE_MISMATCH,
+    VALIDATE_ABND_TEXVIEW_EXPECTED_MULTISAMPLED_IMAGE,
+    VALIDATE_ABND_TEXVIEW_EXPECTED_NON_MULTISAMPLED_IMAGE,
+    VALIDATE_ABND_TEXVIEW_EXPECTED_FILTERABLE_IMAGE,
+    VALIDATE_ABND_TEXVIEW_EXPECTED_DEPTH_IMAGE,
+    VALIDATE_ABND_SIMGVIEW_COMPUTE_PASS_EXPECTED,
+    VALIDATE_ABND_SIMGVIEW_IMAGETYPE_MISMATCH,
+    VALIDATE_ABND_SIMGVIEW_ACCESSFORMAT,
+    VALIDATE_ABND_EXPECTED_SAMPLER_BINDING,
+    VALIDATE_ABND_UNEXPECTED_SAMPLER_COMPARE_NEVER,
+    VALIDATE_ABND_EXPECTED_SAMPLER_COMPARE_NEVER,
+    VALIDATE_ABND_EXPECTED_NONFILTERING_SAMPLER,
+    VALIDATE_ABND_SAMPLER_ALIVE,
+    VALIDATE_ABND_SAMPLER_VALID,
+    VALIDATE_ABND_TEXTURE_BINDING_VS_DEPTHSTENCIL_ATTACHMENT,
+    VALIDATE_ABND_TEXTURE_BINDING_VS_COLOR_ATTACHMENT,
+    VALIDATE_ABND_TEXTURE_BINDING_VS_RESOLVE_ATTACHMENT,
+    VALIDATE_ABND_TEXTURE_VS_STORAGEIMAGE_BINDING,
+    VALIDATE_AU_PASS_EXPECTED,
+    VALIDATE_AU_NO_PIPELINE,
+    VALIDATE_AU_PIPELINE_ALIVE,
+    VALIDATE_AU_PIPELINE_VALID,
+    VALIDATE_AU_PIPELINE_SHADER_ALIVE,
+    VALIDATE_AU_PIPELINE_SHADER_VALID,
+    VALIDATE_AU_NO_UNIFORMBLOCK_AT_SLOT,
+    VALIDATE_AU_SIZE,
+    VALIDATE_DRAW_RENDERPASS_EXPECTED,
+    VALIDATE_DRAW_BASEELEMENT_GE_ZERO,
+    VALIDATE_DRAW_NUMELEMENTS_GE_ZERO,
+    VALIDATE_DRAW_NUMINSTANCES_GE_ZERO,
+    VALIDATE_DRAW_EX_RENDERPASS_EXPECTED,
+    VALIDATE_DRAW_EX_BASEELEMENT_GE_ZERO,
+    VALIDATE_DRAW_EX_NUMELEMENTS_GE_ZERO,
+    VALIDATE_DRAW_EX_NUMINSTANCES_GE_ZERO,
+    VALIDATE_DRAW_EX_BASEINSTANCE_GE_ZERO,
+    VALIDATE_DRAW_EX_BASEVERTEX_VS_INDEXED,
+    VALIDATE_DRAW_EX_BASEINSTANCE_VS_INSTANCED,
+    VALIDATE_DRAW_EX_BASEVERTEX_NOT_SUPPORTED,
+    VALIDATE_DRAW_EX_BASEINSTANCE_NOT_SUPPORTED,
+    VALIDATE_DRAW_REQUIRED_BINDINGS_OR_UNIFORMS_MISSING,
+    VALIDATE_DRAW_WRITE_BUFFER_TRANSIENT_MISSING,
+    VALIDATE_DRAW_WRITE_IMAGE_TRANSIENT_MISSING,
+    VALIDATE_DRAW_INDIRECT_RENDERPASS_EXPECTED,
+    VALIDATE_DRAW_INDIRECT_BUFFER_USAGE,
+    VALIDATE_DRAW_INDIRECT_OFFSET_RANGE,
+    VALIDATE_DRAW_INDIRECT_OFFSET_MULTIPLE_4,
+    VALIDATE_DRAW_INDIRECT_INDEX_BUFFER_OFFSET,
+    VALIDATE_DRAW_INDIRECT_REQUIRED_BINDINGS_OR_UNIFORMS_MISSING,
+    VALIDATE_DRAW_INDIRECT_WRITE_BUFFER_TRANSIENT_MISSING,
+    VALIDATE_DRAW_INDIRECT_WRITE_IMAGE_TRANSIENT_MISSING,
+    VALIDATE_DRAW_INDIRECT_BUFFER_WRITE_BUFFER_TRANSIENT_MISSING,
+    VALIDATE_DRAW_INDIRECT_BUFFER_VS_SBVIEW_READWRITE,
+    VALIDATE_DISPATCH_COMPUTEPASS_EXPECTED,
+    VALIDATE_DISPATCH_NUMGROUPSX,
+    VALIDATE_DISPATCH_NUMGROUPSY,
+    VALIDATE_DISPATCH_NUMGROUPSZ,
+    VALIDATE_DISPATCH_REQUIRED_BINDINGS_OR_UNIFORMS_MISSING,
+    VALIDATE_DISPATCH_WRITE_BUFFER_TRANSIENT_MISSING,
+    VALIDATE_DISPATCH_WRITE_IMAGE_TRANSIENT_MISSING,
+    VALIDATE_DISPATCH_INDIRECT_COMPUTEPASS_EXPECTED,
+    VALIDATE_DISPATCH_INDIRECT_BUFFER_USAGE,
+    VALIDATE_DISPATCH_INDIRECT_OFFSET_RANGE,
+    VALIDATE_DISPATCH_INDIRECT_OFFSET_MULTIPLE_4,
+    VALIDATE_DISPATCH_INDIRECT_REQUIRED_BINDINGS_OR_UNIFORMS_MISSING,
+    VALIDATE_DISPATCH_INDIRECT_WRITE_BUFFER_TRANSIENT_MISSING,
+    VALIDATE_DISPATCH_INDIRECT_WRITE_IMAGE_TRANSIENT_MISSING,
+    VALIDATE_DISPATCH_INDIRECT_BUFFER_WRITE_BUFFER_TRANSIENT_MISSING,
+    VALIDATE_DISPATCH_INDIRECT_BUFFER_VS_SBVIEW_READWRITE,
+    VALIDATE_WRITEBUFFERUNSEALED_USAGE,
+    VALIDATE_WRITEBUFFERTRANSIENT_USAGE,
+    VALIDATE_WRITEBUFFERTRANSIENT_WRITE_BEFORE_BIND,
+    VALIDATE_WRITEBUFFERTRANSIENT_WRITE_BEFORE_COPY,
+    VALIDATE_WRITEBUFFERTRANSIENT_WRITE_BEFORE_INDIRECT,
+    VALIDATE_WRITEBUFFERTRANSIENT_DST_OFFSET_ALIGNMENT,
+    VALIDATE_WRITEBUFFER_SRC_DATA_POINTER,
+    VALIDATE_WRITEBUFFER_SRC_DATA_SIZE,
+    VALIDATE_WRITEBUFFER_SIZE,
+    VALIDATE_WRITEBUFFER_WRITE_OVERFLOW,
+    VALIDATE_WRITEBUFFER_READ_OVERFLOW,
+    VALIDATE_WRITEIMAGEUNSEALED_USAGE,
+    VALIDATE_WRITEIMAGETRANSIENT_USAGE,
+    VALIDATE_WRITEIMAGETRANSIENT_WRITE_BEFORE_BIND,
+    VALIDATE_WRITEIMAGETRANSIENT_WRITE_BEFORE_COPY,
+    VALIDATE_WRITEIMAGE_SRC_DATA_POINTER,
+    VALIDATE_WRITEIMAGE_SRC_DATA_SIZE,
+    VALIDATE_WRITEIMAGE_BYTESPERROW,
+    VALIDATE_WRITEIMAGE_BYTESPERSLICE,
+    VALIDATE_WRITEIMAGE_BYTESPERROW_TOO_SMALL,
+    VALIDATE_WRITEIMAGE_BYTESPERSLICE_TOO_SMALL,
+    VALIDATE_WRITEIMAGE_MIPLEVEL,
+    VALIDATE_WRITEIMAGE_WIDTH,
+    VALIDATE_WRITEIMAGE_HEIGHT,
+    VALIDATE_WRITEIMAGE_NUMSLICES,
+    VALIDATE_WRITEIMAGE_READ_OVERFLOW,
+    VALIDATE_WRITEIMAGE_DST_X_RANGE,
+    VALIDATE_WRITEIMAGE_DST_Y_RANGE,
+    VALIDATE_WRITEIMAGE_DST_SLICE_RANGE,
+    VALIDATE_WRITEIMAGE_WRITE_WIDTH_OVERFLOW,
+    VALIDATE_WRITEIMAGE_WRITE_HEIGHT_OVERFLOW,
+    VALIDATE_WRITEIMAGE_WRITE_NUMSLICES_OVERFLOW,
+    VALIDATE_WRITEIMAGE_DST_X_ALIGNMENT,
+    VALIDATE_WRITEIMAGE_DST_Y_ALIGNMENT,
+    VALIDATE_WRITEIMAGE_WIDTH_MULTIPLE,
+    VALIDATE_WRITEIMAGE_HEIGHT_MULTIPLE,
+    VALIDATE_SEALBUFFER_RESOURCESTATE,
+    VALIDATE_SEALIMAGE_RESOURCESTATE,
+    VALIDATE_COPYBUFFERTOBUFFER_INSIDE_PASS,
+    VALIDATE_COPYBUFFERTOBUFFER_SRC_VS_DST_BUFFER,
+    VALIDATE_COPYBUFFERTOBUFFER_COPY_SRC,
+    VALIDATE_COPYBUFFERTOBUFFER_COPY_DST,
+    VALIDATE_COPYBUFFERTOBUFFER_ZERO_SIZE,
+    VALIDATE_COPYBUFFERTOBUFFER_SRC_OFFSET_ALIGNMENT,
+    VALIDATE_COPYBUFFERTOBUFFER_DST_OFFSET_ALIGNMENT,
+    VALIDATE_COPYBUFFERTOBUFFER_SRC_OVERFLOW,
+    VALIDATE_COPYBUFFERTOBUFFER_DST_OVERFLOW,
+    VALIDATE_COPYBUFFERTOBUFFER_WEBGL2_INDEX_BUFFER,
+    VALIDATE_COPYBUFFERTOBUFFER_SRC_TRANSIENT_MISSING,
+    VALIDATE_COPYBUFFERTOIMAGE_DEPTH_FORMAT_NOT_ALLOWED,
+    VALIDATE_COPYBUFFERTOIMAGE_WEBGL2_INDEX_BUFFER,
+    VALIDATE_COPYBUFFERTOIMAGE_BYTESPERROW_TOO_SMALL,
+    VALIDATE_COPYBUFFERTOIMAGE_BYTESPERSLICE_TOO_SMALL,
+    VALIDATE_COPYBUFFERTOIMAGE_SRC_STAGING_INDEX_BUFFER,
+    VALIDATE_COPYBUFFERTOIMAGE_SRC_STAGING_BUFFER,
+    VALIDATE_COPYBUFFERTOIMAGE_INSIDE_PASS,
+    VALIDATE_COPYBUFFERTOIMAGE_COPY_SRC,
+    VALIDATE_COPYBUFFERTOIMAGE_COPY_DST,
+    VALIDATE_COPYBUFFERTOIMAGE_SRC_OFFSET_ALIGNMENT,
+    VALIDATE_COPYBUFFERTOIMAGE_BYTESPERROW_MULTIPLE_BLOCKSIZE,
+    VALIDATE_COPYBUFFERTOIMAGE_BYTESPERROW_MULTIPLE_256,
+    VALIDATE_COPYBUFFERTOIMAGE_BYTESPERSLICE,
+    VALIDATE_COPYBUFFERTOIMAGE_SRC_OVERFLOW,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_MIPLEVEL,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_WIDTH,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_HEIGHT,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_WIDTH_MULTIPLE,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_HEIGHT_MULTIPLE,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_NUMSLICES,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_X_RANGE,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_Y_RANGE,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_X_ALIGNMENT,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_Y_ALIGNMENT,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_SLICE_RANGE,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_WIDTH_OVERFLOW,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_HEIGHT_OVERFLOW,
+    VALIDATE_COPYBUFFERTOIMAGE_DST_NUMSLICES_OVERFLOW,
+    VALIDATE_COPYBUFFERTOIMAGE_SRC_TRANSIENT_MISSING,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_VS_DST_IMAGE,
+    VALIDATE_COPYIMAGETOIMAGE_INSIDE_PASS,
+    VALIDATE_COPYIMAGETOIMAGE_COPY_SRC,
+    VALIDATE_COPYIMAGETOIMAGE_COPY_DST,
+    VALIDATE_COPYIMAGETOIMAGE_3D_VS_OTHER,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_VS_DST_FORMAT,
+    VALIDATE_COPYIMAGETOIMAGE_RENDERABLE,
+    VALIDATE_COPYIMAGETOIMAGE_MSAA,
+    VALIDATE_COPYIMAGETOIMAGE_WHOLE_MIPLEVEL,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_VS_DST_SIZE,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_MIPLEVEL,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_WIDTH,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_HEIGHT,
+    VALIDATE_COPYIMAGETOIMAGE_DST_MIPLEVEL,
+    VALIDATE_COPYIMAGETOIMAGE_DST_WIDTH,
+    VALIDATE_COPYIMAGETOIMAGE_DST_HEIGHT,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_WIDTH_MULTIPLE,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_HEIGHT_MULTIPLE,
+    VALIDATE_COPYIMAGETOIMAGE_DST_WIDTH_MULTIPLE,
+    VALIDATE_COPYIMAGETOIMAGE_DST_HEIGHT_MULTIPLE,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_NUMSLICES,
+    VALIDATE_COPYIMAGETOIMAGE_DST_NUMSLICES,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_X_RANGE,
+    VALIDATE_COPYIMAGETOIMAGE_DST_X_RANGE,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_Y_RANGE,
+    VALIDATE_COPYIMAGETOIMAGE_DST_Y_RANGE,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_X_ALIGNMENT,
+    VALIDATE_COPYIMAGETOIMAGE_DST_X_ALIGNMENT,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_Y_ALIGNMENT,
+    VALIDATE_COPYIMAGETOIMAGE_DST_Y_ALIGNMENT,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_SLICE_RANGE,
+    VALIDATE_COPYIMAGETOIMAGE_DST_SLICE_RANGE,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_WIDTH_OVERFLOW,
+    VALIDATE_COPYIMAGETOIMAGE_DST_WIDTH_OVERFLOW,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_HEIGHT_OVERFLOW,
+    VALIDATE_COPYIMAGETOIMAGE_DST_HEIGHT_OVERFLOW,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_NUMSLICES_OVERFLOW,
+    VALIDATE_COPYIMAGETOIMAGE_DST_NUMSLICES_OVERFLOW,
+    VALIDATE_COPYIMAGETOIMAGE_SRC_TRANSIENT_MISSING,
+    VALIDATION_FAILED,
 }
 
 /*
@@ -4921,7 +6174,7 @@ Log_Item :: enum i32 {
     .wgpu.disable_bindgroups_cache      false
     .wgpu.bindgroups_cache_size         1024
     .vulkan.copy_staging_buffer_size    4 MB
-    .vulkan.stream_staging_buffer_size  16 MB
+    .vulkan.transient_staging_buffer_size  16 MB
     .vulkan.descriptor_buffer_size      16 MB
 
     .allocator.alloc_fn     0 (in this case, malloc() will be called)
@@ -4989,17 +6242,16 @@ Log_Item :: enum i32 {
     Vulkan specific:
         .vulkan.copy_staging_buffer_size
             Size of the staging buffer in bytes for uploading the initial
-            content of buffers and images, and for updating
-            .usage.dynamic_update resources. The default is 4 MB,
-            bigger resource updates are split into multiple chunks
-            of the staging buffer size
-        .vulkan.stream_staging_buffer_size
-            Size of the staging buffer in bytes for updating .usage.stream_update
+            content of buffers and images and for write-unsealed writes.
+            The default is 4 MB, bigger resource updates are split into
+            multiple chunks of the staging buffer size
+        .vulkan.transient_staging_buffer_size
+            Size of the staging buffer in bytes for updating .usage.write_transient
             resources. The default is 16 MB. The size must be big enough
-            to accomodate all update into .usage.stream_update resources.
+            to accomodate all writes into .usage.write_transient resources.
             Any additional data will cause an error log message and
             incomplete rendering. Note that the actually allocated size
-            will be twice as much because the stream-staging-buffer is
+            will be twice as much because the transient-staging-buffer is
             double-buffered.
         .vulkan.descriptor_buffer_size
             Size of the descriptor-upload buffer in bytes. The default
@@ -5016,37 +6268,38 @@ Log_Item :: enum i32 {
     provided by sokol_app.h.
 */
 Environment_Defaults :: struct {
-	color_format: Pixel_Format,
-	depth_format: Pixel_Format,
-	sample_count: c.int,
+    color_format : Pixel_Format,
+    depth_format : Pixel_Format,
+    sample_count : c.int,
 }
 
 Metal_Environment :: struct {
-	device: rawptr,
+    device : rawptr,
 }
 
 D3d11_Environment :: struct {
-	device:         rawptr,
-	device_context: rawptr,
+    device : rawptr,
+    device_context : rawptr,
 }
 
 Wgpu_Environment :: struct {
-	device: rawptr,
+    device : rawptr,
 }
 
 Vulkan_Environment :: struct {
-	physical_device:    rawptr,
-	device:             rawptr,
-	queue:              rawptr,
-	queue_family_index: u32,
+    instance : rawptr,
+    physical_device : rawptr,
+    device : rawptr,
+    queue : rawptr,
+    queue_family_index : u32,
 }
 
 Environment :: struct {
-	defaults: Environment_Defaults,
-	metal:    Metal_Environment,
-	d3d11:    D3d11_Environment,
-	wgpu:     Wgpu_Environment,
-	vulkan:   Vulkan_Environment,
+    defaults : Environment_Defaults,
+    metal : Metal_Environment,
+    d3d11 : D3d11_Environment,
+    wgpu : Wgpu_Environment,
+    vulkan : Vulkan_Environment,
 }
 
 /*
@@ -5059,8 +6312,8 @@ Environment :: struct {
     function.
 */
 Commit_Listener :: struct {
-	func:      proc "c" (a0: rawptr),
-	user_data: rawptr,
+    func : proc "c" (a0: rawptr),
+    user_data : rawptr,
 }
 
 /*
@@ -5072,9 +6325,9 @@ Commit_Listener :: struct {
     override one function but not the other).
 */
 Allocator :: struct {
-	alloc_fn:  proc "c" (a0: c.size_t, a1: rawptr) -> rawptr,
-	free_fn:   proc "c" (a0: rawptr, a1: rawptr),
-	user_data: rawptr,
+    alloc_fn : proc "c" (a0: c.size_t, a1: rawptr) -> rawptr,
+    free_fn : proc "c" (a0: rawptr, a1: rawptr),
+    user_data : rawptr,
 }
 
 /*
@@ -5089,58 +6342,50 @@ Allocator :: struct {
     (for instance the standard logging function from sokol_log.h).
 */
 Logger :: struct {
-	func:      proc "c" (
-		a0: cstring,
-		a1: u32,
-		a2: u32,
-		a3: cstring,
-		a4: u32,
-		a5: cstring,
-		a6: rawptr,
-	),
-	user_data: rawptr,
+    func : proc "c" (a0: cstring, a1: u32, a2: u32, a3: cstring, a4: u32, a5: cstring, a6: rawptr),
+    user_data : rawptr,
 }
 
 D3d11_Desc :: struct {
-	shader_debugging: bool,
+    shader_debugging : bool,
 }
 
 Metal_Desc :: struct {
-	force_managed_storage_mode:                  bool,
-	use_command_buffer_with_retained_references: bool,
+    force_managed_storage_mode : bool,
+    use_command_buffer_with_retained_references : bool,
 }
 
 Wgpu_Desc :: struct {
-	disable_bindgroups_cache: bool,
-	bindgroups_cache_size:    c.int,
+    disable_bindgroups_cache : bool,
+    bindgroups_cache_size : c.int,
 }
 
 Vulkan_Desc :: struct {
-	copy_staging_buffer_size:   c.int,
-	stream_staging_buffer_size: c.int,
-	descriptor_buffer_size:     c.int,
+    copy_staging_buffer_size : c.int,
+    transient_staging_buffer_size : c.int,
+    descriptor_buffer_size : c.int,
 }
 
 Desc :: struct {
-	_:                       u32,
-	buffer_pool_size:        c.int,
-	image_pool_size:         c.int,
-	sampler_pool_size:       c.int,
-	shader_pool_size:        c.int,
-	pipeline_pool_size:      c.int,
-	view_pool_size:          c.int,
-	uniform_buffer_size:     c.int,
-	max_commit_listeners:    c.int,
-	disable_validation:      bool,
-	enforce_portable_limits: bool,
-	d3d11:                   D3d11_Desc,
-	metal:                   Metal_Desc,
-	wgpu:                    Wgpu_Desc,
-	vulkan:                  Vulkan_Desc,
-	allocator:               Allocator,
-	logger:                  Logger,
-	environment:             Environment,
-	_:                       u32,
+    _ : u32,
+    buffer_pool_size : c.int,
+    image_pool_size : c.int,
+    sampler_pool_size : c.int,
+    shader_pool_size : c.int,
+    pipeline_pool_size : c.int,
+    view_pool_size : c.int,
+    uniform_buffer_size : c.int,
+    max_commit_listeners : c.int,
+    disable_validation : bool,
+    enforce_portable_limits : bool,
+    d3d11 : D3d11_Desc,
+    metal : Metal_Desc,
+    wgpu : Wgpu_Desc,
+    vulkan : Vulkan_Desc,
+    allocator : Allocator,
+    logger : Logger,
+    environment : Environment,
+    _ : u32,
 }
 
 /*
@@ -5150,113 +6395,114 @@ Desc :: struct {
       This group of functions will be expanded as needed.
 */
 D3d11_Buffer_Info :: struct {
-	buf: rawptr,
+    buf : rawptr,
 }
 
 D3d11_Image_Info :: struct {
-	tex2d: rawptr,
-	tex3d: rawptr,
-	res:   rawptr,
+    tex2d : rawptr,
+    tex3d : rawptr,
+    res : rawptr,
 }
 
 D3d11_Sampler_Info :: struct {
-	smp: rawptr,
+    smp : rawptr,
 }
 
 D3d11_Shader_Info :: struct {
-	cbufs: [8]rawptr,
-	vs:    rawptr,
-	fs:    rawptr,
+    cbufs : [8]rawptr,
+    vs : rawptr,
+    fs : rawptr,
 }
 
 D3d11_Pipeline_Info :: struct {
-	il:  rawptr,
-	rs:  rawptr,
-	dss: rawptr,
-	bs:  rawptr,
+    il : rawptr,
+    rs : rawptr,
+    dss : rawptr,
+    bs : rawptr,
 }
 
 D3d11_View_Info :: struct {
-	srv: rawptr,
-	uav: rawptr,
-	rtv: rawptr,
-	dsv: rawptr,
+    srv : rawptr,
+    uav : rawptr,
+    rtv : rawptr,
+    dsv : rawptr,
 }
 
 Mtl_Buffer_Info :: struct {
-	buf:         [2]rawptr,
-	active_slot: c.int,
+    buf : [2]rawptr,
+    active_slot : c.int,
 }
 
 Mtl_Image_Info :: struct {
-	tex:         [2]rawptr,
-	active_slot: c.int,
+    tex : [2]rawptr,
+    active_slot : c.int,
 }
 
 Mtl_Sampler_Info :: struct {
-	smp: rawptr,
+    smp : rawptr,
 }
 
 Mtl_Shader_Info :: struct {
-	vertex_lib:    rawptr,
-	fragment_lib:  rawptr,
-	vertex_func:   rawptr,
-	fragment_func: rawptr,
+    vertex_lib : rawptr,
+    fragment_lib : rawptr,
+    vertex_func : rawptr,
+    fragment_func : rawptr,
 }
 
 Mtl_Pipeline_Info :: struct {
-	rps: rawptr,
-	dss: rawptr,
+    rps : rawptr,
+    dss : rawptr,
 }
 
 Wgpu_Buffer_Info :: struct {
-	buf: rawptr,
+    buf : rawptr,
 }
 
 Wgpu_Image_Info :: struct {
-	tex: rawptr,
+    tex : rawptr,
 }
 
 Wgpu_Sampler_Info :: struct {
-	smp: rawptr,
+    smp : rawptr,
 }
 
 Wgpu_Shader_Info :: struct {
-	vs_mod: rawptr,
-	fs_mod: rawptr,
-	bgl:    rawptr,
+    vs_mod : rawptr,
+    fs_mod : rawptr,
+    bgl : rawptr,
 }
 
 Wgpu_Pipeline_Info :: struct {
-	render_pipeline:  rawptr,
-	compute_pipeline: rawptr,
+    render_pipeline : rawptr,
+    compute_pipeline : rawptr,
 }
 
 Wgpu_View_Info :: struct {
-	view: rawptr,
+    view : rawptr,
 }
 
 Gl_Buffer_Info :: struct {
-	buf:         [2]u32,
-	active_slot: c.int,
+    buf : [2]u32,
+    active_slot : c.int,
 }
 
 Gl_Image_Info :: struct {
-	tex:         [2]u32,
-	tex_target:  u32,
-	active_slot: c.int,
+    tex : [2]u32,
+    tex_target : u32,
+    active_slot : c.int,
 }
 
 Gl_Sampler_Info :: struct {
-	smp: u32,
+    smp : u32,
 }
 
 Gl_Shader_Info :: struct {
-	prog: u32,
+    prog : u32,
 }
 
 Gl_View_Info :: struct {
-	tex_view:                  [2]u32,
-	msaa_render_buffer:        u32,
-	msaa_resolve_frame_buffer: u32,
+    tex_view : [2]u32,
+    msaa_render_buffer : u32,
+    msaa_resolve_frame_buffer : u32,
 }
+

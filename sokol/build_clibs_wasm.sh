@@ -78,4 +78,8 @@ do
     out="$l/sokol_${l}_wasm_gl_release.o"
     echo "$out"
     "$CLANG" "${COMMON[@]}" -O2 -DNDEBUG c/sokol_$l.c -o "$out"
+    # The bindings' wasm branch imports plain `env.o` (upstream's Emscripten convention) while this build produces a named
+    # object per mode. Both are wasm objects, so the same file serves: emit it from the release one, because a pure-WASM
+    # page ships the optimised build and sokol's own assertions are Emscripten-only anyway.
+    cp "$out" "$l/env.o" 
 done

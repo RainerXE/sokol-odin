@@ -1373,7 +1373,18 @@ DEBUG :: #config(SOKOL_APP_DEBUG, SOKOL_DEBUG)
 USE_GL :: #config(SOKOL_USE_GL, false)
 USE_DLL :: #config(SOKOL_DLL, false)
 
-when ODIN_OS == .Windows {
+// Android and iOS are subtargets, not OSes: ODIN_OS is .Linux/.Darwin there too, and the compiler exposes no ODIN_SUBTARGET
+// constant, so the build names the target with -define:SOKOL_TARGET=android|ios|iossim. The archives these names refer to are
+// built by scripts/build_sokol_libs_{android,ios}.sh - build products, never committed.
+_sokol_target :: #config(SOKOL_TARGET, "")
+
+when _sokol_target == "android" {
+    foreign import sokol_app_clib { "sokol_app_android_arm64_gl_release.a", "system:android", "system:log", "system:EGL", "system:GLESv3", "system:aaudio", "system:OpenSLES" }
+} else when _sokol_target == "ios" {
+    foreign import sokol_app_clib { "sokol_app_ios_arm64_metal_release.a", "system:UIKit.framework", "system:Metal.framework", "system:QuartzCore.framework", "system:Foundation.framework", "system:CoreGraphics.framework", "system:AVFoundation.framework", "system:AudioToolbox.framework" }
+} else when _sokol_target == "iossim" {
+    foreign import sokol_app_clib { "sokol_app_iossim_arm64_metal_release.a", "system:UIKit.framework", "system:Metal.framework", "system:QuartzCore.framework", "system:Foundation.framework", "system:CoreGraphics.framework", "system:AVFoundation.framework", "system:AudioToolbox.framework" }
+} else when ODIN_OS == .Windows {
     when USE_DLL {
         when USE_GL {
             when DEBUG { foreign import sokol_app_clib { "../sokol_dll_windows_x64_gl_debug.lib" } }
